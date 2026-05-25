@@ -1,0 +1,50 @@
+mainframe:
+  host: 147.93.154.32
+  port: 23
+  tls: false
+  model: "3279-2"
+  code_page: cp037
+  s3270_path: "C:\\Program Files\\wc3270\\"
+
+session:
+  connect_timeout: 30
+  keystroke_delay: 0.3
+  screen_change_timeout: 10
+
+scope:
+  allowed_datasets:
+    - "ADCDB.*"
+    - "STUDENT.*"
+  forbidden_patterns:
+    - "SYS1.*"
+    - "SYS2.*"
+    - "*.LINKLIB"
+    - "*.LPALIB"
+    - "ADCD.*"
+  read_only_patterns:
+    - "*.PROD.*"
+  suggest_only_patterns:
+    - "*.SECURITY.*"
+    - "*.AUDIT.*"
+    - "*.PAYROLL.CALC.*"
+
+safety:
+  default_mode: READ
+  require_confirmation_token_minutes: 5
+  abend_lockout_calls: 5
+  audit_log_path: "./logs/audit.sqlite"
+  audit_retention_days: 30
+
+rate_limits:
+  calls_per_minute: 60
+  burst: 10
+
+git:
+  workspace_path: "./workspace"
+  auto_commit: true
+  commit_author_name: "mainframe-mcp"
+  commit_author_email: "noreply@local"
+
+logging:
+  level: INFO
+  path: "./logs/mainframe-mcp.log"

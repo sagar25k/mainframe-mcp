@@ -1,0 +1,884 @@
+# mainframe-mcp
+
+A Model Context Protocol (MCP) plugin for Claude Code that gives an AI assistant safe, structured access to an IBM z/OS mainframe — read screens, browse datasets, edit code, submit jobs, and run regression tests, all through natural-language instructions in the Claude Code terminal.
+
+**Status:** Build specification (this document). Implementation proceeds phase by phase.
+
+**Target user:** A developer with a Claude Code terminal, a Python workstation, and access to a TN3270-reachable mainframe.
+
+---
+
+## How to use this document (Claude Code, read this first)
+
+This README is both the human-facing project description **and the authoritative build specification** for Claude Code. When the user asks you to "build Phase N" or "continue the implementation," do the following:
+
+1. **Re-read the relevant phase section in full** before writing any code.
+2. **Honor the Safety Model section unconditionally.** It is not aspirational — every write tool you create must enforce these rules in code, not just in docstrings.
+3. **Follow the file structure under "Project Structure" exactly.** New files go where this document says they go.
+4. **Match the tool signatures in the "Tool Surface Specification" section.** Tool names, parameters, return types, and module assignments are fixed.
+5. **At the end of each phase, run the acceptance criteria checklist.** Do not move to the next phase until the current one passes.
+6. **When in doubt, ask the user.** Do not invent new tools, change the safety model, or skip phases without explicit confirmation.
+
+If any instruction in this document conflicts with a verbal user request, surface the conflict and ask for clarification rather than silently choosing one.
+
+---
+
+## Table of contents
+
+1. [Project goals](#1-project-goals)
+2. [Target environment](#2-target-environment)
+3. [Tech stack](#3-tech-stack)
+4. [Architecture](#4-architecture)
+5. [Safety model](#5-safety-model)
+6. [Project structure](#6-project-structure)
+7. [Configuration](#7-configuration)
+8. [Implementation phases](#8-implementation-phases)
+9. [Tool surface specification](#9-tool-surface-specification)
+10. [Coding conventions](#10-coding-conventions)
+11. [Testing and verification](#11-testing-and-verification)
+12. [Distribution](#12-distribution)
+13. [Appendices](#13-appendices)
+
+---
+
+## 1. Project goals
+
+### What this plugin does
+
+When fully built, `mainframe-mcp` lets a Claude Code user accomplish mainframe development tasks by talking to Claude in plain English:
+
+- *"Log in to the mainframe and show me what's on the screen."*
+- *"List the COBOL members in `ADCDB.SOURCE.COBOL`."*
+- *"Read `PAY001` and explain what it does."*
+- *"There's an S0C7 in PAY001. Find the bug and fix it."* (with confirmation step)
+- *"Submit the compile JCL and tell me when it finishes."*
+- *"Run the regression test suite against the payroll transaction."*
+
+### Six capabilities, built in order
+
+1. **Read** — screens, PDS members, datasets, job output. (Phase 1–2)
+2. **Write** — edit existing members, create new ones, with Git versioning. (Phase 3)
+3. **Audit** — analyze code for issues, propose fixes via three-tier autonomy. (Phase 3, refined later)
+4. **Submit & monitor** — JCL submission, job status, SYSOUT retrieval. (Phase 4)
+5. **Navigate** — keyboard-only ISPF/CICS navigation through Claude's instruction. (Phase 1+)
+6. **Test** — automated regression testing of screen flows and batch jobs. (Phase 5)
+
+### Non-goals
+
+- Real-time multi-user collaboration. Single-user, single-session.
+- Production deployment. This is a learning/portfolio project against ADCD.
+- Offensive security tooling. No brute force, no fuzzing, no protected-field tampering.
+- Bypassing mainframe security. Every action is taken as the logged-in user with their normal RACF permissions.
+
+---
+
+## 2. Target environment
+
+### Mainframe
+
+| Property | Value |
+|----------|-------|
+| Type | IBM ADCD (Application Developer's Controlled Distribution) |
+| z/OS version | 1.10 |
+| Host | `147.93.154.32` (public learning instance) |
+| TN3270 port | `23` (plain — no TLS available) |
+| Authentication | Plain RACF userid/password |
+| Default test user | `ADCDB` / `TEST` (publicly documented defaults) |
+| z/OSMF available? | **No** (z/OS 1.10 predates z/OSMF) |
+| File transfer | Plain FTP (z/OS FTP server on standard port 21) |
+
+### Workstation
+
+| Property | Value |
+|----------|-------|
+| OS | Windows 11 (primary), should also work on Linux/macOS |
+| Python | 3.11.9 (confirmed installed) |
+| Working directory | `C:\mainframe-mcp` |
+| Virtual environment | `.venv` inside the working directory |
+| 3270 client | `wc3270` (Windows distribution of x3270) — provides `s3270.exe` |
+| AI client | Claude Code (Anthropic CLI) |
+
+### Why these choices
+
+- **ADCD over real corporate mainframe**: no compliance constraints, free to experiment.
+- **Plain FTP over Zowe REST**: z/OS 1.10 has no z/OSMF, so Zowe's REST mode is unavailable. FTP is built into z/OS and works against any version.
+- **`p3270` over `py3270`**: `py3270` has not been updated in over a year and is effectively unmaintained. `p3270` is actively maintained, has a cleaner API, and wraps the same `s3270` binary.
+
+---
+
+## 3. Tech stack
+
+### Exact versions
+
+```
+Python              >= 3.11.0
+mcp                 >= 1.27.0      # Official MCP SDK with FastMCP
+p3270               latest          # TN3270 wrapper around s3270
+keyring             latest          # OS credential store
+pyyaml              latest          # Config file parsing
+# Standard library: ftplib, sqlite3, subprocess, pathlib, logging
+```
+
+### System requirements
+
+- `s3270.exe` (from wc3270) on PATH
+- `git` on PATH
+- Node.js + `@anthropic-ai/claude-code` for the AI client
+
+### Why each dependency
+
+| Dependency | Purpose | Alternatives considered |
+|------------|---------|--------------------------|
+| `mcp` | MCP protocol implementation | `fastmcp` standalone — rejected, extra dep with no benefit for this scope |
+| `p3270` | TN3270 client | `py3270` (unmaintained), `robotframework-mainframe3270` (kept as Phase 5 option for full test scripts) |
+| `keyring` | Credential storage | `.env` file (rejected — secrets in plaintext) |
+| `pyyaml` | Config | TOML (acceptable alternative, YAML chosen for familiarity) |
+| `ftplib` (stdlib) | File transfer to z/OS | Zowe CLI (not available without z/OSMF) |
+| `sqlite3` (stdlib) | Audit log | JSON lines (rejected — harder to query) |
+
+---
+
+## 4. Architecture
+
+### Diagram
+
+```
+┌─────────────────────┐
+│   Claude Code CLI   │
+│   (your terminal)   │
+└──────────┬──────────┘
+           │ stdio / JSON-RPC (MCP protocol)
+           │
+   ┌───────┴────────┐
+   │                │
+┌──┴──────────┐  ┌──┴───────────┐  ┌──────────────┐
+│ read MCP    │  │ write MCP    │  │ test MCP     │
+│ (always on) │  │ (opt-in)     │  │ (opt-in)     │
+└──┬──────────┘  └──┬───────────┘  └──┬───────────┘
+   │                │                  │
+   │                │                  │
+   ├────────────────┴──────────────────┤
+   │                                   │
+   ▼                                   ▼
+┌──────────────────┐         ┌──────────────────┐
+│  s3270 process   │         │ FTP client       │
+│  (TN3270 stream) │         │ (file transfer)  │
+└────────┬─────────┘         └────────┬─────────┘
+         │ port 23                    │ port 21
+         │                            │
+         └────────────┬───────────────┘
+                      ▼
+         ┌────────────────────────┐
+         │  ADCD z/OS 1.10        │
+         │  147.93.154.32         │
+         │  (TSO, ISPF, JES, PDS) │
+         └────────────────────────┘
+```
+
+### Three MCP servers, not one
+
+The plugin is implemented as **three separate MCP server processes**, each registered independently with Claude Code:
+
+- **`mainframe-read`** — always loaded. Read-only tools: screens, datasets, job output, navigation (keystrokes that don't write data).
+- **`mainframe-write`** — loaded only when `MAINFRAME_MODE=WRITE` is set. Modifies PDS members, submits jobs, deletes things. All operations gated by safety rules.
+- **`mainframe-test`** — loaded only when `MAINFRAME_MODE=TEST` is set. Captures baselines, runs test scripts, compares results.
+
+**Why three instead of one:**
+1. The write tools literally do not exist in the read server, so they cannot be called by accident.
+2. Different sessions can run different modes (read-only by default, write only when intentional).
+3. Smaller per-server tool surfaces are easier for the AI to use correctly.
+
+### Session model
+
+Each server process maintains **one persistent TN3270 session** to the mainframe. Sessions are:
+- Opened on first tool call (lazy connect) or explicitly via `connect()`.
+- Health-checked before every tool call via a fast ping.
+- Auto-reconnected on broken pipe (handles mainframe-side timeouts).
+- Closed cleanly on server shutdown via `atexit`.
+
+### Code-writing pattern (important)
+
+When Claude edits a member, the flow is:
+
+```
+1. read_member() pulls PDS member → workspace/COBOL/PAY001.cbl
+2. Claude reads the local file, proposes changes
+3. edit_member() writes new content → workspace/COBOL/PAY001.cbl
+4. Auto-stage in git: `git add workspace/COBOL/PAY001.cbl`
+5. Show diff to user; require confirmation for sensitive datasets
+6. Upload to PDS via FTP: STORE workspace/COBOL/PAY001.cbl → ADCDB.SOURCE.COBOL(PAY001)
+7. Commit: `git commit -m "Claude: <description>"`
+```
+
+From the user's perspective, the code appears in their ISPF emulator after a refresh (F5). **No copy-paste.** Git is the safety net — every change is versioned locally before it touches the mainframe.
+
+---
+
+## 5. Safety model
+
+These rules are **non-negotiable**. They are enforced in code, not just in documentation. Tools that violate these rules must refuse to execute even if the AI passes "correct"-looking arguments.
+
+### Three-tier autonomy
+
+Every potentially-modifying action is classified into one of three tiers:
+
+| Tier | Behavior | Examples |
+|------|----------|----------|
+| **Auto-apply** | Tool executes, logs the action, returns result. | Whitespace fixes, comment additions, lint fixes, JCL syntax corrections. |
+| **Confirm-then-apply** | Tool returns a diff and waits. Requires the user to issue an explicit confirmation tool call. | Logic changes, new validation rules, JCL parameter changes. |
+| **Suggest-only** | Tool writes a proposal file to `proposals/` and returns a summary. No mainframe write happens. User applies manually if desired. | Anything touching financial calculations, security exits, regulated/audit code. |
+
+**Implementation rule:** The tier of each operation is determined by a deterministic function `classify_change(target, change_type)` in `safety/classifier.py`, NOT by the AI's self-reported confidence.
+
+### Hard rules (always enforced)
+
+1. **Read-only by default.** The write server only loads when `MAINFRAME_MODE=WRITE` is explicitly set AND the `--allow-writes` flag is passed at startup.
+2. **Dataset scope is enforced.** Any write tool calls `permissions.check_write_allowed(dataset)` as its first line. If the dataset matches any pattern in `scope.forbidden_patterns` or doesn't match any in `scope.allowed_datasets`, the tool raises `PermissionDenied` and refuses.
+3. **Sensitive patterns are read-only forever.** Patterns like `SYS1.*`, `*.LINKLIB`, `*.PROD.*` (configurable) cannot be written to even in write mode.
+4. **Snapshot before write.** Before any modification of a PDS member, the current content is downloaded to `workspace/<dataset>/<member>` and committed to git. If git commit fails, the write does not proceed.
+5. **Abend stops automation.** If `check_for_errors()` detects an abend on the current screen, the next 5 tool calls auto-refuse with a message asking the user to investigate. (Prevents runaway loops on broken sessions.)
+6. **Audit log every tool call.** Every invocation of any tool — read or write — writes a row to `logs/audit.sqlite` with timestamp, userid, tool name, arguments (passwords redacted), and outcome.
+7. **Rate limits.** Default 60 tool calls per minute, configurable. Excess calls block until the window clears.
+8. **No credential exposure.** Passwords are read from OS keychain. They never appear in tool arguments, return values, log output, or screen captures.
+
+### Escalation protocol
+
+When a tool would land in **confirm-then-apply** tier, it returns a structured response Claude shows to the user:
+
+```
+PROPOSED CHANGE: edit_member ADCDB.SOURCE.COBOL(PAY001)
+TIER: confirm-then-apply
+REASON: Modifies logic inside PROCEDURE DIVISION (not whitespace/comments only).
+
+DIFF:
+- 0010     MOVE EMP-ID TO WS-LOOKUP-KEY
++ 0010     IF EMP-ID IS NUMERIC
++ 0011         MOVE EMP-ID TO WS-LOOKUP-KEY
++ 0012     ELSE
++ 0013         DISPLAY 'INVALID EMP-ID'
++ 0014         GOBACK
++ 0015     END-IF
+
+CONFIRM by calling: confirm_change(token="<token>")
+REJECT by ignoring or calling: reject_change(token="<token>")
+```
+
+The token is single-use and expires in 5 minutes.
+
+### What this means for the AI assistant
+
+Claude should:
+- Always identify the dataset being targeted before any write.
+- Surface diffs to the user before confirming any change.
+- Stop and ask the user when uncertain about a fix's impact.
+- Never claim a change was applied if a tool returned `PermissionDenied` or `RequiresConfirmation`.
+
+---
+
+## 6. Project structure
+
+```
+mainframe-mcp/
+├── README.md                       # This file (the build spec)
+├── LICENSE                         # MIT (default)
+├── pyproject.toml                  # Package metadata + dependencies
+├── requirements.txt                # Pinned deps for reproducibility
+├── .gitignore                      # Excludes .venv, logs/, secrets, workspace/
+├── .env.example                    # Template env file for users
+├── config.example.yaml             # Template config
+│
+├── src/mainframe_mcp/
+│   ├── __init__.py
+│   ├── config.py                   # YAML + env var loader, keyring access
+│   ├── audit.py                    # SQLite audit log (append-only)
+│   │
+│   ├── core/
+│   │   ├── __init__.py
+│   │   ├── session.py              # Persistent TN3270 session wrapper around p3270
+│   │   ├── ftp_client.py           # FTP wrapper for dataset transfer
+│   │   ├── screen_parser.py        # Row-numbered formatting, signature detection
+│   │   └── exceptions.py           # PermissionDenied, RequiresConfirmation, etc.
+│   │
+│   ├── safety/
+│   │   ├── __init__.py
+│   │   ├── permissions.py          # check_write_allowed(), scope rules
+│   │   ├── classifier.py           # classify_change() — three-tier logic
+│   │   ├── abend.py                # check_for_errors(), abend code list
+│   │   └── rate_limiter.py         # Token-bucket rate limiting
+│   │
+│   ├── servers/
+│   │   ├── __init__.py
+│   │   ├── read_server.py          # mainframe-read MCP server
+│   │   ├── write_server.py         # mainframe-write MCP server
+│   │   └── test_server.py          # mainframe-test MCP server
+│   │
+│   └── tools/
+│       ├── __init__.py
+│       ├── screen_tools.py         # get_screen, find_text, get_text_at, ...
+│       ├── nav_tools.py            # send_enter, send_pf, wait_for_text, ...
+│       ├── dataset_tools.py        # list_datasets, read_member, ...
+│       ├── job_tools.py            # submit_jcl, check_job, fetch_sysout, ...
+│       ├── write_tools.py          # edit_member, create_member, ...
+│       └── test_tools.py           # capture_baseline, run_test, ...
+│
+├── workspace/                      # Local git repo of downloaded PDS members
+│   └── .gitkeep
+│
+├── proposals/                      # Suggest-only tier writes proposals here
+│   └── .gitkeep
+│
+├── logs/                           # SQLite audit log + debug logs
+│   └── .gitkeep
+│
+├── tests/                          # pytest suite
+│   ├── __init__.py
+│   ├── conftest.py
+│   ├── test_config.py
+│   ├── test_session.py             # uses recorded screens, no live mainframe
+│   ├── test_permissions.py
+│   └── fixtures/
+│       └── screens/
+│
+└── docs/
+    ├── INSTALL.md                  # User-facing install guide
+    ├── USAGE.md                    # Example Claude Code prompts
+    └── DEVELOPMENT.md              # How to extend / contribute
+```
+
+---
+
+## 7. Configuration
+
+### Sources of truth, in priority order
+
+1. Command-line flags (highest priority)
+2. Environment variables
+3. `config.yaml` in working directory
+4. Built-in defaults (lowest priority)
+
+### `config.example.yaml`
+
+```yaml
+mainframe:
+  host: 147.93.154.32
+  port: 23
+  tls: false
+  model: "3279-2"
+  code_page: cp037                 # ADCD default
+  s3270_path: "C:\\Program Files\\wc3270\\"
+
+session:
+  connect_timeout: 30              # seconds
+  keystroke_delay: 0.3             # seconds between sends
+  screen_change_timeout: 10        # default wait timeout
+
+scope:
+  # Allowed dataset patterns (write tools refuse anything not matching)
+  allowed_datasets:
+    - "ADCDB.*"
+    - "STUDENT.*"
+  # Forbidden patterns (never written, even if otherwise allowed)
+  forbidden_patterns:
+    - "SYS1.*"
+    - "SYS2.*"
+    - "*.LINKLIB"
+    - "*.LPALIB"
+    - "ADCD.*"                     # ADCD's own system datasets
+  # Read-only-mandatory patterns (subset of forbidden, more explicit)
+  read_only_patterns:
+    - "*.PROD.*"
+
+safety:
+  default_mode: READ               # READ | WRITE | TEST
+  require_confirmation_token_minutes: 5
+  abend_lockout_calls: 5           # auto-refuse N calls after abend
+  audit_log_path: "./logs/audit.sqlite"
+  audit_retention_days: 30
+
+rate_limits:
+  calls_per_minute: 60
+  burst: 10
+
+git:
+  workspace_path: "./workspace"
+  auto_commit: true
+  commit_author_name: "mainframe-mcp"
+  commit_author_email: "noreply@local"
+
+logging:
+  level: INFO                      # DEBUG | INFO | WARNING | ERROR
+  path: "./logs/mainframe-mcp.log"
+```
+
+### Environment variables
+
+| Variable | Purpose | Required |
+|----------|---------|----------|
+| `MAINFRAME_HOST` | Override `mainframe.host` | No |
+| `MAINFRAME_USERID` | RACF userid for this session | Yes |
+| `MAINFRAME_MODE` | `READ` \| `WRITE` \| `TEST` | No (defaults to READ) |
+| `MAINFRAME_CONFIG` | Path to config.yaml | No (defaults to `./config.yaml`) |
+| `MAINFRAME_DEBUG` | `0` \| `1` | No |
+
+### Secret storage
+
+The RACF password is stored in the OS keychain via the `keyring` library:
+
+```python
+import keyring
+keyring.set_password("mainframe-mcp", os.environ["MAINFRAME_USERID"], password)
+```
+
+Set it once with a small helper script (`scripts/set_password.py`); never type it in code, prompts, or config files.
+
+---
+
+## 8. Implementation phases
+
+Each phase is independently shippable. Do not start a phase until the prior phase's acceptance criteria pass.
+
+### Phase 0 — Environment verification (already done)
+
+Confirmed:
+- Python 3.11.9 installed
+- wc3270 / `s3270.exe` to be installed and verified by user
+- Network reach to `147.93.154.32:23` confirmed via VISTA emulator
+- Claude Code installed and signed in
+
+**Acceptance criteria:** Smoke test script (provided separately) prints the ADCD welcome screen to stdout when run.
+
+### Phase 1 — Read-only TN3270 MCP server
+
+**Goal:** Claude Code can log in to the mainframe, read screens, navigate ISPF, and report what it sees.
+
+**Deliverables:**
+
+1. **Project skeleton.** Create directory structure under `src/mainframe_mcp/` exactly as specified in section 6. Empty `__init__.py` files where needed.
+2. **`pyproject.toml`** with declared dependencies.
+3. **`config.py`** — load YAML, layer env vars, expose typed config object.
+4. **`audit.py`** — SQLite-backed append-only log with schema:
+   ```sql
+   CREATE TABLE audit (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     timestamp TEXT NOT NULL,
+     userid TEXT NOT NULL,
+     tool_name TEXT NOT NULL,
+     arguments_json TEXT NOT NULL,   -- passwords redacted
+     outcome TEXT NOT NULL,           -- 'ok' | 'error' | 'refused'
+     details TEXT
+   );
+   ```
+5. **`core/session.py`** — `MainframeSession` class wrapping `p3270.P3270Client`:
+   - `connect()` — opens s3270 subprocess, connects to host.
+   - `login(userid)` — fetches password from keyring, sends VTAM logon sequence, waits for TSO READY.
+   - `ensure_connected()` — health-check + auto-reconnect.
+   - `disconnect()` — clean shutdown.
+   - `get_raw_screen()` — current screen as 24x80 text.
+   - `send(text)` — type into current field.
+   - `send_aid(key)` — send ENTER/PFn/PAn/CLEAR.
+   - `wait_for_text(pattern, timeout)` — poll until match or timeout.
+   - `wait_for_change(timeout)` — poll until screen differs.
+6. **`core/screen_parser.py`** — `format_screen()` returns row-numbered text matching hack3270's `{i+1:2}| {line}` format; `identify_screen()` checks for known signatures and returns a screen ID.
+7. **`safety/abend.py`** — list of abend codes (`S0C7`, `S0C4`, `ASRA`, `AICA`, `AEY7`, `APCT`, `ASRB`, `AEXL`, `DFHAC2`, `ABEND`, plus generic `Sxxx` and `Uxxxx` patterns). Function `detect_abend(screen_text) -> Optional[str]`.
+8. **`safety/rate_limiter.py`** — token-bucket implementation, blocking variant.
+9. **`tools/screen_tools.py`** — `get_screen`, `find_text`, `get_text_at`, `analyze_screen_fields`, `check_for_errors`.
+10. **`tools/nav_tools.py`** — `send_enter`, `send_pf` (1-24), `send_pa` (1-3), `send_clear`, `send_keys`, `wait_for_text`, `wait_for_screen_change`.
+11. **`servers/read_server.py`** — `FastMCP("mainframe-read", instructions=...)`. Register all read + nav tools. Define `_ensure_connected()` helper that wraps every tool. Include `connect`, `login`, `disconnect`, `status` as session-management tools.
+
+**Acceptance criteria:**
+
+- `claude mcp add mainframe-read -- python -m mainframe_mcp.servers.read_server` succeeds.
+- In Claude Code, asking "connect to the mainframe as ADCDB and tell me what's on the screen" results in Claude calling `connect`, `login`, then `get_screen`, and returning a sensible description of the ADCD welcome banner.
+- Asking "navigate to ISPF option 3.4" results in Claude sending `ISPF`, ENTER, `3.4`, ENTER, and reporting the dataset list panel.
+- Audit log `logs/audit.sqlite` contains rows for every tool call with no plaintext passwords.
+- Disconnecting and reconnecting works without restarting the MCP server.
+
+### Phase 2 — Dataset reads via FTP
+
+**Goal:** Browse PDS contents and read members without scraping ISPF.
+
+**Deliverables:**
+
+1. **`core/ftp_client.py`** — `MainframeFTP` class:
+   - `connect()` — uses same host as TN3270, port 21, same RACF credentials.
+   - `list_datasets(pattern)` — equivalent of TSO `LISTCAT LEVEL(...)`.
+   - `list_members(pds)` — directory listing of a PDS.
+   - `read_member(pds_member)` — returns text content (ASCII-translated by z/OS FTP server).
+   - `get_dataset_info(name)` — DCB attributes.
+2. **`tools/dataset_tools.py`** — `list_datasets`, `list_members`, `read_member`, `get_dataset_info`. All read-only, no scope restrictions on reads (reading is always safe).
+3. **Register tools in `servers/read_server.py`.**
+
+**Acceptance criteria:**
+
+- "List the COBOL members in ADCDB.SOURCE.COBOL" returns a member list.
+- "Read PAY001 and explain it" returns the COBOL source and a sensible explanation.
+- Reading a non-existent member returns a clean error, not a crash.
+
+### Phase 3 — Write operations with Git + FTP + three-tier autonomy
+
+**Goal:** Claude can edit code, with full safety scaffolding.
+
+**Deliverables:**
+
+1. **`safety/permissions.py`** — `check_write_allowed(dataset) -> None | raise PermissionDenied`. Matches against `scope.allowed_datasets`, `scope.forbidden_patterns`, `scope.read_only_patterns`. Tested exhaustively.
+2. **`safety/classifier.py`** — `classify_change(target, change_type, diff) -> Tier`. Returns one of `AUTO`, `CONFIRM`, `SUGGEST`. Initial rules:
+   - `SUGGEST` if target matches any pattern in `safety.suggest_only_patterns` (configurable list including security exits, audit logging code).
+   - `AUTO` if diff is whitespace-only OR comment-only OR JCL syntax fix.
+   - Everything else → `CONFIRM`.
+3. **Git integration utilities** — wrap `subprocess.run("git ...")` calls in `core/git_helper.py`. Functions: `init_workspace_repo()`, `stage_file()`, `commit(message)`, `diff(file)`, `snapshot_before_write(dataset, member)`.
+4. **Confirmation token system** — `safety/tokens.py`. Generate short tokens, store in-memory with 5-minute TTL, single-use.
+5. **`tools/write_tools.py`** — `edit_member`, `create_member`, `delete_member`, `confirm_change`, `reject_change`, `propose_change` (suggest-only entry point).
+6. **`servers/write_server.py`** — separate `FastMCP("mainframe-write")` server. Refuses to start unless `MAINFRAME_MODE=WRITE` AND `--allow-writes` flag are both present. Loads ALL read tools (shared) PLUS write tools.
+
+**Acceptance criteria:**
+
+- Read-mode session: asking Claude to edit anything results in "I don't have write tools available; please restart in write mode."
+- Write-mode session: editing a member in `ADCDB.*` works end-to-end (read → diff → confirm → ftp upload → git commit), member updated on mainframe.
+- Editing a member in `SYS1.*` is refused with `PermissionDenied` regardless of confirmation.
+- Whitespace-only edits skip confirmation (auto-tier).
+- Logic edits return a diff + token; calling `confirm_change(token)` applies it.
+- Workspace git history shows one commit per applied change.
+
+### Phase 4 — Job submission and monitoring
+
+**Goal:** Compile and run code.
+
+**Deliverables:**
+
+1. **`tools/job_tools.py`** — `submit_jcl(pds_member)`, `check_job(job_id)`, `fetch_sysout(job_id, ddname="ALL")`, `list_my_jobs()`, `cancel_job(job_id)` (write-mode only, confirm tier).
+2. JCL submission is **WRITE-tier** because it consumes mainframe resources, but checking job status and reading SYSOUT is READ-tier.
+3. Job IDs are tracked in a session-local list so Claude can refer to "the last job."
+
+**Acceptance criteria:**
+
+- Submitting an ALLOCATE JCL succeeds and returns a job ID.
+- Checking status returns "RUNNING" then "OUTPUT" then return code.
+- Fetching SYSOUT of a failed compile shows the error messages.
+- An abend in SYSOUT triggers `detect_abend` and is highlighted in the response.
+
+### Phase 5 — Testing automation
+
+**Goal:** Regression-test mainframe applications.
+
+**Deliverables:**
+
+1. **`tools/test_tools.py`**:
+   - `capture_baseline(test_name, screens=[])` — records the expected screen sequence for a flow.
+   - `run_test(test_name)` — replays the recorded keystrokes, captures actual screens, computes diff.
+   - `compare_screens(actual, baseline)` — structured diff highlighting fields that differ.
+   - `list_baselines()`, `delete_baseline(name)`.
+2. Baselines stored in `tests/baselines/<test_name>.yaml`.
+3. **`servers/test_server.py`** — separate `FastMCP("mainframe-test")` server.
+
+**Acceptance criteria:**
+
+- Recording a 3-screen ISPF navigation flow creates a baseline file.
+- Replaying it against the same target produces "PASS."
+- Replaying against an intentionally-changed screen produces a clear diff and "FAIL."
+
+---
+
+## 9. Tool surface specification
+
+### Naming convention
+
+All tools use `snake_case`. Group prefixes are NOT used in the function name (FastMCP exposes functions by their Python name). Grouping is done via module organization and clear docstrings.
+
+### Read server tools (always available)
+
+#### Session management
+
+```python
+def connect() -> str
+def login(userid: str) -> str
+def disconnect() -> str
+def status() -> str
+def reconnect() -> str
+```
+
+#### Screen reading
+
+```python
+def get_screen() -> str
+def find_text(pattern: str) -> str
+def get_text_at(row: int, col: int, length: int = 80) -> str
+def analyze_screen_fields() -> str
+def identify_screen() -> str            # returns known screen_id or "UNKNOWN"
+def check_for_errors() -> str           # abend detection
+```
+
+#### Navigation
+
+```python
+def send_enter() -> str
+def send_pf(number: int) -> str         # 1..24
+def send_pa(number: int) -> str         # 1..3
+def send_clear() -> str
+def send_keys(text: str) -> str
+def wait_for_text(pattern: str, timeout: float = 10.0) -> str
+def wait_for_screen_change(timeout: float = 10.0) -> str
+```
+
+#### Datasets (read only)
+
+```python
+def list_datasets(pattern: str) -> str
+def list_members(pds: str) -> str
+def read_member(pds_member: str) -> str
+def get_dataset_info(dataset: str) -> str
+```
+
+#### Jobs (status only)
+
+```python
+def list_my_jobs() -> str
+def check_job(job_id: str) -> str
+def fetch_sysout(job_id: str, ddname: str = "ALL") -> str
+```
+
+### Write server tools (write mode only)
+
+All of the read tools, PLUS:
+
+```python
+def edit_member(pds_member: str, new_content: str, description: str) -> str
+def create_member(pds_member: str, content: str, description: str) -> str
+def delete_member(pds_member: str, confirm_token: str) -> str
+def submit_jcl(pds_member: str) -> str
+def cancel_job(job_id: str, confirm_token: str) -> str
+
+def confirm_change(token: str) -> str
+def reject_change(token: str) -> str
+def list_pending_changes() -> str
+def propose_change(target: str, description: str, proposed_diff: str) -> str
+```
+
+### Test server tools (test mode only)
+
+All read tools, PLUS:
+
+```python
+def capture_baseline(test_name: str, description: str = "") -> str
+def run_test(test_name: str) -> str
+def compare_screens(actual: str, baseline_name: str) -> str
+def list_baselines() -> str
+def delete_baseline(test_name: str, confirm_token: str) -> str
+```
+
+### Return value conventions
+
+- **All tools return `str`.** Even when returning structured data, format it as readable text. FastMCP exposes the string to the AI.
+- **Action tools that modify state return the resulting screen** (formatted, row-numbered). Example: `send_enter()` returns the new screen, not "ok."
+- **Errors return a string starting with `ERROR:`** followed by a short explanation, NOT a raised exception (raised exceptions are auto-converted by FastMCP but lose context).
+- **Refusals return `REFUSED:` prefix** with reason. Examples: `REFUSED: dataset SYS1.PARMLIB matches forbidden pattern`, `REFUSED: write tools not loaded in READ mode`.
+- **Confirmation prompts return `CONFIRM:` prefix** followed by diff + token instructions.
+
+---
+
+## 10. Coding conventions
+
+### General
+
+- **Python 3.11+ features OK.** Use `match`/`case`, type aliases, `dataclass(slots=True)`.
+- **Type hints on every function.** FastMCP uses them to generate tool schemas.
+- **Docstrings on every tool.** First line is a short description (becomes the tool description in MCP). Following lines explain arguments and return value. Claude reads these — write them for an AI audience.
+- **No bare `except:`.** Catch specific exceptions; let real bugs surface.
+- **Logging, not print.** Use the `logging` module configured in `mainframe_mcp/__init__.py`.
+
+### Tool function pattern
+
+Every tool follows this skeleton:
+
+```python
+@mcp.tool()
+def some_action(arg1: str, arg2: int = 0) -> str:
+    """One-line description for the AI.
+
+    Longer explanation if needed. Mention edge cases the AI should know about.
+
+    Args:
+        arg1: What this is.
+        arg2: What this is, default 0.
+    """
+    try:
+        rate_limiter.acquire()
+        session = ensure_connected()
+        audit.log_call("some_action", {"arg1": arg1, "arg2": arg2})
+
+        # ... actual work ...
+
+        audit.log_outcome("ok")
+        return format_result(result)
+
+    except PermissionDenied as e:
+        audit.log_outcome("refused", str(e))
+        return f"REFUSED: {e}"
+    except Exception as e:
+        audit.log_outcome("error", str(e))
+        logger.exception("some_action failed")
+        return f"ERROR: {e}"
+```
+
+### Imports
+
+- Standard library imports first, then third-party, then local. Each group alphabetized.
+- Use relative imports within the package: `from ..core.session import MainframeSession`.
+
+### File size
+
+- Aim for ≤ 400 lines per file.
+- If a tools module grows past that, split by feature group (e.g., `nav_tools.py` → `nav_aid_tools.py` + `nav_wait_tools.py`).
+
+---
+
+## 11. Testing and verification
+
+### Unit tests (pytest)
+
+- Located in `tests/`.
+- Mock the `MainframeSession` for most tests using recorded screen captures.
+- Permission tests (`test_permissions.py`) must be exhaustive — every pattern category gets tests for matching and non-matching cases.
+- Run with `pytest -v` from project root.
+
+### Integration tests
+
+- Live tests that hit the real ADCD mainframe. Marked with `@pytest.mark.live`.
+- Skipped by default; run with `pytest -m live`.
+- Use a dedicated test dataset prefix (`ADCDB.MCPTEST.*`) so tests don't conflict with hand-driven work.
+
+### Manual acceptance per phase
+
+Each phase has its acceptance criteria listed in section 8. Run through them with Claude Code before declaring the phase done. Document any deviations in `docs/CHANGELOG.md`.
+
+### Recommended verification flow for Claude Code
+
+After implementing a phase:
+
+1. Run unit tests: `pytest -v`
+2. Register MCP server with Claude Code (if not already): `claude mcp add ...`
+3. Restart Claude Code session.
+4. Run through the natural-language acceptance prompts from section 8.
+5. Inspect audit log to confirm clean records.
+
+---
+
+## 12. Distribution
+
+### GitHub repository
+
+- Public repo: `github.com/<your-username>/mainframe-mcp`
+- License: MIT (default; user can change before publishing).
+- Branch protection: optional for a personal project, recommended for any shared use.
+
+### What users need to install
+
+Documented in `docs/INSTALL.md`. Summary:
+
+1. Clone the repo.
+2. Install Python 3.11+ and wc3270 (Windows) or x3270 (Linux/Mac).
+3. Create venv and install requirements.
+4. Copy `config.example.yaml` → `config.yaml`, edit host/scope.
+5. Set userid env var and password in keyring.
+6. Register MCP servers with Claude Code.
+
+### Configurability for other mainframes
+
+The plugin is designed so that other users can target their own mainframe by changing `config.yaml`:
+
+- Different host/port → just change those values.
+- Different code page (e.g., `cp1140` for European EBCDIC) → change `mainframe.code_page`.
+- Different scope rules → edit `scope.allowed_datasets` and friends.
+- TLS-enabled mainframe → set `mainframe.tls: true` and `mainframe.port: 992`.
+
+**Defaults in `config.example.yaml` point at ADCD because that's the assumed development target. Production users override.**
+
+### Optional: list in the MCP server registry
+
+After the plugin is stable, optionally submit a PR to `github.com/modelcontextprotocol/servers` to list it in the community registry. Not required.
+
+---
+
+## 13. Appendices
+
+### A. Abend code reference
+
+| Code | Meaning | Typical cause |
+|------|---------|---------------|
+| `S0C1` | Operation exception | Invalid instruction (uninitialized branch target) |
+| `S0C4` | Protection exception | Out-of-bounds memory access |
+| `S0C7` | Data exception | Bad numeric data (non-numeric in numeric field) |
+| `S322` | Time limit exceeded | Job ran too long |
+| `S806` | Module not found | Missing load module in STEPLIB |
+| `S913` | Security violation | RACF denial |
+| `U4038` | Language Environment | COBOL runtime error |
+| `ASRA` | CICS abend (program check) | Same family as S0C* |
+| `AICA` | CICS abend (transaction timeout) | Loop or wait too long |
+| `AEY7` | CICS abend (no authorization) | Resource not authorized |
+| `APCT` | CICS abend (program not found) | PROGRAM not in PPT |
+| `DFHAC2206` | CICS message | Transaction abnormally terminated |
+
+### B. ADCD-specific notes
+
+- Default datasets begin with `ADCD.*` and `SYS1.*`. These are system datasets — do not write.
+- User-allocated datasets typically begin with the userid (`ADCDB.*` for user ADCDB).
+- ISPF is started by typing `ISPF` at the TSO READY prompt.
+- TSO LOGON is automatic upon TN3270 connection if `LOGON` is the application.
+- The ADCD welcome banner shows documented default credentials — these are not secrets.
+
+### C. Common ISPF panels and their signatures
+
+| Screen ID | Signature (row, text) | Description |
+|-----------|----------------------|-------------|
+| `TSO_READY` | (24, "READY") | TSO command prompt |
+| `ISPF_PRIMARY` | (1, "ISPF Primary Option Menu") | ISPF main menu |
+| `ISPF_DSLIST` | (1, "Data Set List Utility") | Option 3.4 dataset list |
+| `ISPF_EDIT` | (1, "EDIT") | Editing a member |
+| `ISPF_BROWSE` | (1, "BROWSE") | Browsing a member |
+| `SDSF_HOME` | (1, "Display Filter View Print Options") | SDSF main panel |
+
+Add more as discovered during Phase 1 work; store in `safety/screens.py`.
+
+### D. Useful references
+
+- ADCD documentation: `http://dtsc.dfw.ibm.com/adcd.html`
+- x3270 / wc3270 documentation: `https://x3270.org`
+- MCP specification: `https://modelcontextprotocol.io`
+- z/OS FTP user's guide (IBM Knowledge Center)
+- `p3270` library: `https://github.com/mstiri/p3270`
+- hack3270 (reference for screen-handling patterns, NOT offensive tools): `https://github.com/gglessner/hack3270`
+
+### E. Glossary
+
+| Term | Meaning |
+|------|---------|
+| ADCD | Application Developer's Controlled Distribution (IBM's z/OS for developer learning) |
+| AID | Attention Identifier (any key that sends data to host: ENTER, PFn, PAn, CLEAR) |
+| CICS | Customer Information Control System (online transaction processing) |
+| EBCDIC | Extended Binary Coded Decimal Interchange Code (mainframe character encoding) |
+| ISPF | Interactive System Productivity Facility (mainframe TUI/IDE) |
+| JCL | Job Control Language (batch job specification) |
+| JES | Job Entry Subsystem (batch scheduler) |
+| MCP | Model Context Protocol (the standard this plugin implements) |
+| PDS | Partitioned Data Set (mainframe "folder" containing members) |
+| RACF | Resource Access Control Facility (z/OS security manager) |
+| SDSF | System Display and Search Facility (job spool viewer) |
+| TSO | Time Sharing Option (interactive z/OS user environment) |
+| TN3270 | Telnet 3270 (the wire protocol for IBM terminals) |
+| z/OSMF | z/OS Management Facility (REST API for z/OS — not available on z/OS 1.10) |
+
+---
+
+## Implementation kickoff checklist
+
+Before Claude Code writes its first line, verify:
+
+- [ ] Phase 0 environment setup is complete and smoke test passes.
+- [ ] You've read this README in full once.
+- [ ] You understand the three-tier autonomy and read-only-by-default model.
+- [ ] You know the project name is `mainframe-mcp` and the target is ADCD z/OS 1.10.
+- [ ] You're working in `C:\mainframe-mcp` with `.venv` activated.
+- [ ] Git is initialized; first commit is this README + `.gitignore` + `LICENSE`.
+
+When all six are checked, begin **Phase 1**.
+
+End of build specification.

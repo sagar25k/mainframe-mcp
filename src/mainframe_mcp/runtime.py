@@ -1,0 +1,153 @@
+"""Shared runtime singletons used by every tool module."""
+from __future__ import annotations
+
+import atexit
+import functools
+import logging
+from dataclasses import dataclass
+from typing import Any, Callable, TypeVar
+
+from .audit import AuditLog
+from .config import Config, load_config
+from .core.exceptions import (
+    AbendLockout,
+    LoginError,
+    MainframeError,
+    PermissionDenied,
+    RateLimitExceeded,
+    RequiresConfirmation,
+    ScreenTimeout,
+    SessionError,
+)
+from .core.session import MainframeSession
+from .safety.abend_state import AbendLockoutState
+from .safety.rate_limiter import TokenBucket
+
+logger = logging.getLogger("mainframe_mcp.runtime")
+
+F = TypeVar("F", bound=Callable[..., str])
+
+
+@dataclass(slots=True)
+class Runtime:
+    cfg: Config
+    session: MainframeSession
+    audit: AuditLog
+    rate_limiter: TokenBucket
+    abend_state: AbendLockoutState
+
+
+_runtime: Runtime | None = None
+
+
+def get_runtime() -> Runtime:
+    global _runtime
+    if _runtime is None:
+        cfg = load_config()
+        session = MainframeSession(cfg)
+        audit = AuditLog(cfg.safety.audit_log_path, cfg.userid)
+        bucket = TokenBucket(cfg.rate_limits.calls_per_minute, cfg.rate_limits.burst)
+        lockout = AbendLockoutState(cfg.safety.abend_lockout_calls)
+        _runtime = Runtime(cfg=cfg, session=session, audit=audit, rate_limiter=bucket, abend_state=lockout)
+        atexit.register(_shutdown)
+    return _runtime
+
+
+def _shutdown() -> None:
+    global _runtime
+    if _runtime is None:
+        return
+    try:
+        _runtime.session.disconnect()
+    except Exception:
+        pass
+    try:
+        _runtime.audit.close()
+    except Exception:
+        pass
+    _runtime = None
+
+
+def tool_wrapper(
+    name: str,
+    *,
+    requires_session: bool = True,
+    arg_keys: tuple[str, ...] | None = None,
+) -> Callable[[F], F]:
+    """Decorator: rate-limit, audit, abend lockout, exception normalization.
+
+    Tools return strings prefixed with REFUSED:/ERROR:/CONFIRM: per spec.
+    """
+
+    def deco(fn: F) -> F:
+        @functools.wraps(fn)
+        def wrapped(*args: Any, **kwargs: Any) -> str:
+            rt = get_runtime()
+            call_args = {k: v for k, v in kwargs.items()}
+            if arg_keys:
+                for i, key in enumerate(arg_keys):
+                    if i < len(args):
+                        call_args[key] = args[i]
+            row = rt.audit.log_call(name, call_args)
+
+            try:
+                rt.rate_limiter.acquire()
+                locked, code = rt.abend_state.consume()
+                if locked:
+                    msg = (
+                        f"abend lockout active ({code}); "
+                        f"{rt.abend_state.remaining} call(s) remaining before resume"
+                    )
+                    rt.audit.log_outcome("refused", msg, row_id=row)
+                    return f"REFUSED: {msg}"
+
+                if requires_session:
+                    rt.session.ensure_connected()
+
+                result = fn(*args, **kwargs)
+                if isinstance(result, str) and result.startswith(("REFUSED:", "ERROR:", "CONFIRM:")):
+                    rt.audit.log_outcome(
+                        "refused" if result.startswith("REFUSED:") else "error" if result.startswith("ERROR:") else "ok",
+                        result.split(":", 1)[1].strip()[:200],
+                        row_id=row,
+                    )
+                    return result
+
+                # Abend detection is the explicit job of check_for_errors; do NOT
+                # scan generic tool result strings here (they may contain the literal
+                # word "ABEND" as part of an informational message).
+                rt.audit.log_outcome("ok", None, row_id=row)
+                return str(result)
+
+            except PermissionDenied as e:
+                rt.audit.log_outcome("refused", str(e), row_id=row)
+                return f"REFUSED: {e}"
+            except RequiresConfirmation as e:
+                rt.audit.log_outcome("refused", str(e), row_id=row)
+                return f"CONFIRM: {e}"
+            except RateLimitExceeded as e:
+                rt.audit.log_outcome("refused", str(e), row_id=row)
+                return f"REFUSED: {e}"
+            except AbendLockout as e:
+                rt.audit.log_outcome("refused", str(e), row_id=row)
+                return f"REFUSED: {e}"
+            except LoginError as e:
+                rt.audit.log_outcome("error", str(e), row_id=row)
+                return f"ERROR: login failed: {e}"
+            except ScreenTimeout as e:
+                rt.audit.log_outcome("error", str(e), row_id=row)
+                return f"ERROR: timeout: {e}"
+            except SessionError as e:
+                rt.audit.log_outcome("error", str(e), row_id=row)
+                return f"ERROR: session: {e}"
+            except MainframeError as e:
+                rt.audit.log_outcome("error", str(e), row_id=row)
+                return f"ERROR: {e}"
+            except Exception as e:  # last resort
+                logger.exception("%s failed", name)
+                rt.audit.log_outcome("error", repr(e), row_id=row)
+                return f"ERROR: {type(e).__name__}: {e}"
+
+        return wrapped  # type: ignore[return-value]
+
+    return deco

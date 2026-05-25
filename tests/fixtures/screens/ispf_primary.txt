@@ -1,0 +1,17 @@
+                          ISPF Primary Option Menu
+ Option ===>
+
+  0  Settings      Terminal and user parameters
+  1  View          Display source data or listings
+  2  Edit          Create or change source data
+  3  Utilities     Perform utility functions
+  4  Foreground    Interactive language processing
+  5  Batch         Submit job for language processing
+  6  Command       Enter TSO or Workstation commands
+  7  Dialog Test   Perform dialog testing
+  9  IBM Products  IBM program development products
+  10 SCLM          SW Configuration Library Manager
+  11 Workplace     ISPF Object/Action Workplace
+  M  More          Additional IBM products
+
+  Enter X to Terminate using log/list defaults

@@ -1,0 +1,127 @@
+"""Configuration loader: YAML file + env overrides + typed dataclasses."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+@dataclass(slots=True)
+class MainframeCfg:
+    host: str = "127.0.0.1"
+    port: int = 23
+    tls: bool = False
+    model: str = "3279-2"
+    code_page: str = "cp037"
+    s3270_path: str = ""
+
+
+@dataclass(slots=True)
+class SessionCfg:
+    connect_timeout: int = 30
+    keystroke_delay: float = 0.3
+    screen_change_timeout: int = 10
+
+
+@dataclass(slots=True)
+class ScopeCfg:
+    allowed_datasets: list[str] = field(default_factory=list)
+    forbidden_patterns: list[str] = field(default_factory=list)
+    read_only_patterns: list[str] = field(default_factory=list)
+    suggest_only_patterns: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class SafetyCfg:
+    default_mode: str = "READ"
+    require_confirmation_token_minutes: int = 5
+    abend_lockout_calls: int = 5
+    audit_log_path: str = "./logs/audit.sqlite"
+    audit_retention_days: int = 30
+
+
+@dataclass(slots=True)
+class RateLimitCfg:
+    calls_per_minute: int = 60
+    burst: int = 10
+
+
+@dataclass(slots=True)
+class GitCfg:
+    workspace_path: str = "./workspace"
+    auto_commit: bool = True
+    commit_author_name: str = "mainframe-mcp"
+    commit_author_email: str = "noreply@local"
+
+
+@dataclass(slots=True)
+class LoggingCfg:
+    level: str = "INFO"
+    path: str = "./logs/mainframe-mcp.log"
+
+
+@dataclass(slots=True)
+class Config:
+    mainframe: MainframeCfg = field(default_factory=MainframeCfg)
+    session: SessionCfg = field(default_factory=SessionCfg)
+    scope: ScopeCfg = field(default_factory=ScopeCfg)
+    safety: SafetyCfg = field(default_factory=SafetyCfg)
+    rate_limits: RateLimitCfg = field(default_factory=RateLimitCfg)
+    git: GitCfg = field(default_factory=GitCfg)
+    logging: LoggingCfg = field(default_factory=LoggingCfg)
+    userid: str = ""
+    mode: str = "READ"
+    debug: bool = False
+    config_path: str = ""
+
+
+def _merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def _load_yaml(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    with path.open("r", encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    if not isinstance(data, dict):
+        raise ValueError(f"config root must be mapping: {path}")
+    return data
+
+
+def _build_section(cls, data: dict[str, Any]):
+    fields = {k: v for k, v in data.items() if hasattr(cls(), k)}
+    return cls(**fields)
+
+
+def load_config(path: str | None = None) -> Config:
+    cfg_path = Path(path or os.environ.get("MAINFRAME_CONFIG") or "./config.yaml")
+    data = _load_yaml(cfg_path)
+
+    cfg = Config()
+    cfg.config_path = str(cfg_path.resolve()) if cfg_path.is_file() else ""
+    cfg.mainframe = _build_section(MainframeCfg, data.get("mainframe", {}))
+    cfg.session = _build_section(SessionCfg, data.get("session", {}))
+    cfg.scope = _build_section(ScopeCfg, data.get("scope", {}))
+    cfg.safety = _build_section(SafetyCfg, data.get("safety", {}))
+    cfg.rate_limits = _build_section(RateLimitCfg, data.get("rate_limits", {}))
+    cfg.git = _build_section(GitCfg, data.get("git", {}))
+    cfg.logging = _build_section(LoggingCfg, data.get("logging", {}))
+
+    if host := os.environ.get("MAINFRAME_HOST"):
+        cfg.mainframe.host = host
+    cfg.userid = os.environ.get("MAINFRAME_USERID", "")
+    cfg.mode = os.environ.get("MAINFRAME_MODE", cfg.safety.default_mode).upper()
+    cfg.debug = os.environ.get("MAINFRAME_DEBUG", "0") == "1"
+    if cfg.debug:
+        cfg.logging.level = "DEBUG"
+    return cfg

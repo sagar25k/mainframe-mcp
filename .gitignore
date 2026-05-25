@@ -1,0 +1,28 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+build/
+dist/
+
+# Secrets / runtime
+.env
+config.yaml
+logs/*
+!logs/.gitkeep
+workspace/*
+!workspace/.gitkeep
+proposals/*
+!proposals/.gitkeep
+*.sqlite
+*.sqlite-journal
+p3270.log
+*.log
+
+# IDE
+.vscode/
+.idea/
+*.swp

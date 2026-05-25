@@ -1,0 +1,5 @@
+mcp>=1.27.0
+p3270
+keyring
+pyyaml
+pytest>=8
