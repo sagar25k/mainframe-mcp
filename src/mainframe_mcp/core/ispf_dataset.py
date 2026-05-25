@@ -71,154 +71,162 @@ class IspfDatasetAdapter:
         return self._extract_member_names(output)
 
     def read_member(self, pds_member: str) -> str:
-        """Read a PDS member via TSO BROWSE → ISPEXEC fallback chain.
+        """Read a PDS member via the ISPF 3.4 (DSLIST) ``M`` → ``B`` flow.
 
-        Three strategies in order:
-          1. TSO ``ISPSTART CMD(BROWSE 'ds(member)')`` from a fresh READY prompt.
-             Opens an ISPF Browse panel; F8 paginate, F3 exit.
-          2. From inside ISPF, option ``6`` + ``ISPEXEC BROWSE``.
-          3. Last resort: ISPF View Entry Panel with Tab navigation (brittle).
+        Canonical browse path that sidesteps Entry-Panel cursor positioning:
 
-        The ISPF Browse panel ALWAYS prefixes each content row with a 6-digit
-        line number, so scraping is unambiguous once we reach it.
+        1. ``=3.4`` → DSLIST entry panel.
+        2. Fill ``Dsname Level`` with the PDS name, ENTER → DSLIST result list.
+        3. Locate the row containing the PDS; ``MoveCursor(row, 2)``, send ``M``,
+           ENTER → member list panel for that PDS.
+        4. Locate the row containing the target member; ``MoveCursor(row, 2)``,
+           send ``B``, ENTER → BROWSE mode on that member.
+        5. Capture data lines, page with PF8 until ``BOTTOM OF DATA``.
+        6. PF3 × 3 to back out (Browse → MemberList → DSLIST → 3.4 entry / Primary).
         """
         ds, member = self._split_pds_member(pds_member)
-        dsn_member = f"'{ds}({member})'"
+        client = self._session._client
+
         with self._lock:
             self._session.ensure_connected()
-            content_lines = self._try_read_via_ispstart(dsn_member)
-            if not content_lines:
-                content_lines = self._try_read_via_option6(dsn_member)
-            if not content_lines:
-                content_lines = self._try_read_via_view_entry(ds, member)
-            if not content_lines:
-                # Last screen may indicate not-found; surface as DatasetNotFound.
-                rows = normalize_screen(self._session.get_raw_screen())
-                if self._mentions_not_found(rows):
-                    self._return_to_ispf_primary()
-                    raise DatasetNotFound(pds_member)
+            assert client is not None
+            self._ensure_at_ispf_primary()
+
+            # Step 1-2: 3.4 entry panel.
+            self._session.send_text("=3.4")
+            self._session.send_aid("ENTER")
+            if not self._session.wait_for_text("Data Set List Utility", timeout=8):
                 self._return_to_ispf_primary()
-                raise RuntimeError(
-                    f"could not browse {pds_member} via ISPSTART, option 6, or View Entry"
-                )
+                raise RuntimeError("=3.4 did not reach DSLIST entry panel")
+            self._fill_3_4_dsname_level(ds)
+            self._session.send_aid("ENTER")
+            time.sleep(0.6)
+            try:
+                client.waitForField()
+            except Exception:
+                pass
+
+            # Step 3: locate PDS row on DSLIST result.
+            rows = normalize_screen(self._session.get_raw_screen())
+            if self._mentions_not_found(rows):
+                self._return_to_ispf_primary()
+                raise DatasetNotFound(ds)
+            pds_row = self._find_row_with(rows, ds, exact_dataset=True)
+            if pds_row is None:
+                self._return_to_ispf_primary()
+                raise DatasetNotFound(ds)
+
+            # Step 4: M line command on the PDS row.
+            client.moveTo(pds_row, 2)
+            client.sendText("M")
+            client.sendEnter()
+            time.sleep(0.6)
+            try:
+                client.waitForField()
+            except Exception:
+                pass
+
+            # Step 5: locate member row on the member list.
+            rows = normalize_screen(self._session.get_raw_screen())
+            if self._mentions_not_found(rows) or self._screen_says_empty_member_list(rows):
+                # Back out cleanly.
+                self._session.send_aid("PF3")
+                time.sleep(0.3)
+                self._session.send_aid("PF3")
+                time.sleep(0.3)
+                self._return_to_ispf_primary()
+                raise DatasetNotFound(pds_member)
+            member_row = self._find_row_with(rows, member, exact_member=True)
+            if member_row is None:
+                self._session.send_aid("PF3")
+                time.sleep(0.3)
+                self._session.send_aid("PF3")
+                time.sleep(0.3)
+                self._return_to_ispf_primary()
+                raise DatasetNotFound(pds_member)
+
+            # Step 6: B line command on the member row → BROWSE.
+            # ISPF member-list panels show a 9-char input field starting at col 3
+            # (rendered as nine underscores: ``_________``). Cursor must land
+            # inside it; col 2 is part of the protected leading-margin attribute.
+            client.moveTo(member_row, 3)
+            client.sendText("B")
+            client.sendEnter()
+            time.sleep(0.7)
+            try:
+                client.waitForField()
+            except Exception:
+                pass
+
+            # Step 7: capture BROWSE content, paging with PF8.
+            content_lines: list[str] = []
+            self._collect_browse_data(content_lines)
+
+            # Step 8: PF3 × 3 back out (BROWSE → MemberList → DSLIST).
+            for _ in range(3):
+                self._session.send_aid("PF3")
+                time.sleep(0.3)
         self._return_to_ispf_primary()
         return "\n".join(content_lines)
 
-    def _try_read_via_ispstart(self, dsn_member: str) -> list[str]:
-        """Strategy 1: drop to TSO READY, run ISPSTART CMD(BROWSE ...)."""
-        try:
-            self._ensure_at_tso_ready()
-        except Exception:
-            return []
-        client = self._session._client
-        assert client is not None
-        client.sendText(f"ISPSTART CMD(BROWSE {dsn_member})")
-        client.sendEnter()
-        time.sleep(1.5)
-        try:
-            client.waitForField()
-        except Exception:
-            pass
-        rows = normalize_screen(client.getScreen() or "")
-        joined = " ".join(rows).upper()
-        if "COMMAND ISPSTART NOT FOUND" in joined or "INVALID" in joined and "ISPSTART" in joined:
-            return []
-        if self._mentions_not_found(rows):
-            return []
-        # Expect a BROWSE-style panel now.
-        out: list[str] = []
-        self._collect_browse_content(out)
-        # Exit BROWSE then ISPF.
-        self._session.send_aid("PF3")
-        time.sleep(0.4)
-        self._session.send_aid("PF3")
-        time.sleep(0.4)
-        return out
+    def _fill_process_option_field(self, value: str) -> None:
+        """Fill the ``Process Option . . . .`` field on the log-disposition panel."""
+        self._fill_dot_leader_field("Process Option", value)
 
-    def _try_read_via_option6(self, dsn_member: str) -> list[str]:
-        """Strategy 2: from ISPF Primary, =6 + ISPEXEC BROWSE."""
-        try:
-            self._ensure_at_ispf_primary()
-        except Exception:
-            return []
-        self._session.send_text("=6")
-        self._session.send_aid("ENTER")
-        time.sleep(0.6)
-        client = self._session._client
-        assert client is not None
-        client.sendText(f"ISPEXEC BROWSE DATASET({dsn_member})")
-        client.sendEnter()
-        time.sleep(1.5)
-        try:
-            client.waitForField()
-        except Exception:
-            pass
-        rows = normalize_screen(client.getScreen() or "")
-        joined = " ".join(rows).upper()
-        if "INVALID" in joined and "ISPEXEC" in joined:
-            self._session.send_aid("PF3")
-            return []
-        if self._mentions_not_found(rows):
-            self._session.send_aid("PF3")
-            return []
-        out: list[str] = []
-        self._collect_browse_content(out)
-        self._session.send_aid("PF3")
-        time.sleep(0.4)
-        self._session.send_aid("PF3")
-        time.sleep(0.4)
-        return out
-
-    def _try_read_via_view_entry(self, ds: str, member: str) -> list[str]:
-        """Strategy 3 (legacy): drive the View Entry Panel via Tab navigation."""
-        try:
-            self._ensure_at_ispf_primary()
-        except Exception:
-            return []
-        self._session.send_text("=1")
-        self._session.send_aid("ENTER")
-        if not self._session.wait_for_text("View Entry Panel", timeout=8):
-            return []
-        try:
-            self._fill_view_entry_name(f"{ds}({member})")
-        except Exception:
-            return []
-        self._session.send_aid("ENTER")
-        time.sleep(0.8)
+    def _fill_dot_leader_field(self, label: str, value: str) -> None:
+        """Find a `<label> . . .` style field on the current panel and type ``value``."""
         rows = normalize_screen(self._session.get_raw_screen())
-        if self._mentions_not_found(rows):
-            self._session.send_aid("PF3")
-            return []
-        out: list[str] = []
-        self._collect_browse_content(out)
-        self._session.send_aid("PF3")
-        time.sleep(0.4)
-        return out
-
-    def _fill_view_entry_name(self, value: str) -> None:
-        """Use moveToFirstInputField + Tab to land on the Name field, then type."""
         client = self._session._client
         assert client is not None
+        for r, line in enumerate(rows, start=1):
+            idx = line.find(label)
+            if idx < 0:
+                continue
+            tail = line[idx + len(label):]
+            m = re.search(r"(?:\s\.)+\s", tail)
+            if not m:
+                offset = idx + len(label)
+                while offset < len(line) and line[offset] == " ":
+                    offset += 1
+                col = offset + 1
+            else:
+                col = idx + len(label) + m.end() + 1
+            client.moveTo(r, col)
+            client.delField()
+            client.sendText(value)
+            return
+        raise RuntimeError(f"field {label!r} not found on current panel")
+
+    def _fill_3_4_dsname_level(self, value: str) -> None:
+        """Locate the ``Dsname Level . . .`` field on the ISPF 3.4 entry panel
+        and replace its value with ``value`` (uppercased, no member suffix).
+        """
         rows = normalize_screen(self._session.get_raw_screen())
-        # Count the Group sub-fields on the panel to derive the right tab count.
-        group_subfields = 1
-        for line in rows:
-            if line.lstrip().startswith("Group"):
-                # Each `. . .` (three dots with spaces) is one sub-field.
-                group_subfields = max(1, len(re.findall(r"\.\s*\.\s*\.", line)))
-                break
-        # Tab order on the View Entry Panel:
-        #   Project (1), Group×N (1..N), Type, Member, Name ← target
-        # moveToFirstInputField lands on Project, so tabs = N (groups) + 3.
-        tabs_to_name = group_subfields + 3
-        client.moveToFirstInputField()
-        for _ in range(tabs_to_name):
-            client.sendTab()
-        client.delField()
-        client.sendText(f"'{value.upper()}'")
+        client = self._session._client
+        assert client is not None
+        for r, line in enumerate(rows, start=1):
+            idx = line.find("Dsname Level")
+            if idx < 0:
+                continue
+            tail = line[idx + len("Dsname Level"):]
+            # Skip the dot-leader filler `. . .` then land on the first input col.
+            m = re.search(r"(?:\s\.)+\s", tail)
+            if not m:
+                # Fallback: skip any whitespace.
+                offset = idx + len("Dsname Level")
+                while offset < len(line) and line[offset] == " ":
+                    offset += 1
+                col = offset + 1
+            else:
+                col = idx + len("Dsname Level") + m.end() + 1
+            client.moveTo(r, col)
+            client.delField()
+            client.sendText(value.upper())
+            return
+        raise RuntimeError("Dsname Level field not found on ISPF 3.4 entry panel")
 
     def _ensure_at_ispf_primary(self) -> None:
-        for attempt in range(12):
+        for _ in range(14):
             rows = normalize_screen(self._session.get_raw_screen())
             upper = " ".join(rows).upper()
             if "ISPF PRIMARY OPTION MENU" in upper:
@@ -227,6 +235,17 @@ class IspfDatasetAdapter:
                     time.sleep(0.3)
                     continue
                 return
+            if "SPECIFY DISPOSITION OF LOG" in upper or "LOG DATA SET DISPOSITION" in upper:
+                # ISPF =X log-disposition panel. Clear any stale invalid value
+                # in the Process Option field with PF3, then write "2"
+                # (delete without printing) and ENTER to dismiss cleanly.
+                if "INVALID" in upper:
+                    self._session.send_aid("PF3")
+                    time.sleep(0.4)
+                self._fill_process_option_field("2")
+                self._session.send_aid("ENTER")
+                time.sleep(0.5)
+                continue
             if any(line.strip() == _TSO_READY_LINE for line in rows):
                 self._session.send_text("ISPF")
                 self._session.send_aid("ENTER")
@@ -243,15 +262,21 @@ class IspfDatasetAdapter:
         except Exception:  # pragma: no cover
             pass
 
-    def _collect_browse_content(self, out: list[str]) -> None:
-        """Capture View/Browse panel content paging with F8 until BOTTOM OF DATA."""
+    def _collect_browse_data(self, out: list[str]) -> None:
+        """Page through an ISPF BROWSE panel with PF8, capturing data lines.
+
+        Each iteration: extract content rows (filtering BROWSE chrome and the
+        Top/Bottom-of-Data dividers), then PF8 to scroll one screen forward.
+        Stops when the screen signature stops changing, the bottom-of-data
+        divider appears, or the safety cap is reached.
+        """
         last_signature: str | None = None
         for _ in range(self._cfg.dataset.max_scrape_pages):
             rows = normalize_screen(self._session.get_raw_screen())
             sig = "|".join(r.rstrip() for r in rows)
             if sig == last_signature:
                 break
-            self._extract_browse_lines(rows, out)
+            self._extract_browse_data_lines(rows, out)
             last_signature = sig
             if self._at_browse_bottom(rows):
                 break
@@ -262,19 +287,103 @@ class IspfDatasetAdapter:
     def _at_browse_bottom(rows: Iterable[str]) -> bool:
         for line in rows:
             up = line.upper()
-            if "BOTTOM OF DATA" in up or "**END**" in up:
+            if "BOTTOM OF DATA" in up or "END OF DATA" in up or "**END**" in up:
                 return True
         return False
 
-    @staticmethod
-    def _extract_browse_lines(rows: Iterable[str], out: list[str]) -> None:
-        """ISPF View/Browse rows have a 6-digit line number in cols 1-6 followed
-        by a space then content.  Strip the prefix and append content.
+    _FKEY_FOOTER_RE = re.compile(r"\bF\d{1,2}\s*=")
+    _DIVIDER_CHARS = frozenset("-= ")
+
+    @classmethod
+    def _is_browse_chrome(cls, line: str) -> bool:
+        """True for ISPF BROWSE panel chrome rows (title, command line, ruler,
+        Top/Bottom-of-Data dividers, status footer, function-key legend).
+        """
+        stripped = line.strip()
+        if not stripped:
+            return True
+        upper = stripped.upper()
+        if upper.startswith("BROWSE"):
+            return True
+        if upper.startswith("COMMAND ===>") or upper.startswith("COMMAND==="):
+            return True
+        if "TOP OF DATA" in upper or "BOTTOM OF DATA" in upper or "END OF DATA" in upper:
+            return True
+        # Asterisk divider line (banner of asterisks).
+        if set(stripped) <= {"*", " "} and stripped.count("*") >= 5:
+            return True
+        # Column ruler `----+----1----+----2`.
+        if re.match(r"^[\-+0-9]+$", stripped.replace(" ", "")) and stripped.count("+") >= 2:
+            return True
+        # Pure-dash divider line.
+        if set(stripped) <= cls._DIVIDER_CHARS and stripped.count("-") >= 20:
+            return True
+        # Menu action bar at top of newer BROWSE panels.
+        if upper.startswith("MENU ") and "HELP" in upper:
+            return True
+        # Function-key footer — two or more ``Fn=`` tokens on one line.
+        if len(cls._FKEY_FOOTER_RE.findall(upper)) >= 2:
+            return True
+        # Caption tail like "Line 00000000 Col 001 080".
+        if re.search(r"\bLINE \d+\b", upper) and "COL" in upper:
+            return True
+        return False
+
+    @classmethod
+    def _extract_browse_data_lines(cls, rows: Iterable[str], out: list[str]) -> None:
+        """Capture content lines from an ISPF BROWSE panel.
+
+        BROWSE on z/OS 1.10 does NOT prefix data rows with line numbers (that
+        format is EDIT/VIEW). Each data row is the raw record. We filter chrome
+        rows by structure and append the rest as-is (trailing spaces stripped).
         """
         for line in rows:
-            stripped = line.rstrip()
-            if len(stripped) >= 8 and stripped[:6].isdigit() and stripped[6] == " ":
-                out.append(stripped[7:])
+            if cls._is_browse_chrome(line):
+                continue
+            out.append(line.rstrip())
+
+    @staticmethod
+    def _find_row_with(
+        rows: Iterable[str],
+        target: str,
+        *,
+        exact_dataset: bool = False,
+        exact_member: bool = False,
+    ) -> int | None:
+        """Return the 1-based row index of the first matching row.
+
+        ``exact_dataset``: matches when the first whitespace-delimited token of
+        the row equals the target (DSLIST result panel layout).
+
+        ``exact_member``: matches when EITHER the first token equals the target
+        OR the row begins with a line-command placeholder (underscores) followed
+        by the target as the next token (ISPF member-list panel layout).
+
+        Otherwise falls back to substring match.
+        """
+        upper_target = target.strip().upper().strip("'")
+        for r, line in enumerate(rows, start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            tokens = stripped.split()
+            first = tokens[0].upper()
+            if exact_dataset and first == upper_target:
+                return r
+            if exact_member:
+                if first == upper_target:
+                    return r
+                if len(tokens) >= 2 and tokens[1].upper() == upper_target:
+                    return r
+                continue
+            if not (exact_dataset or exact_member) and upper_target in line.upper():
+                return r
+        return None
+
+    @staticmethod
+    def _screen_says_empty_member_list(rows: Iterable[str]) -> bool:
+        joined = " ".join(rows).upper()
+        return "NO MEMBERS" in joined or "EMPTY DATA SET" in joined
 
     def get_dataset_info(self, dataset: str) -> DatasetInfo:
         dataset = dataset.strip().upper().strip("'")
@@ -325,7 +434,7 @@ class IspfDatasetAdapter:
 
     def _ensure_at_tso_ready(self) -> None:
         """Drive the session from any state to a TSO READY prompt."""
-        for attempt in range(12):
+        for _ in range(12):
             rows = normalize_screen(self._session.get_raw_screen())
             if any(line.strip() == _TSO_READY_LINE for line in rows):
                 return
@@ -347,6 +456,10 @@ class IspfDatasetAdapter:
                 self._session.send_text("=X")
                 self._session.send_aid("ENTER")
                 time.sleep(0.5)
+                continue
+            if "SPECIFY DISPOSITION OF LOG" in upper or "LOG DATA SET" in upper:
+                self._session.send_aid("ENTER")
+                time.sleep(0.4)
                 continue
             if "LICENSED MATERIALS" in upper or "PROPERTY OF IBM" in upper:
                 self._session.send_aid("ENTER")

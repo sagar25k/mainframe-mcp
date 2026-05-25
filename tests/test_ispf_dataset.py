@@ -105,3 +105,101 @@ def test_has_more_prompt_true():
 
 def test_has_more_prompt_false():
     assert IspfDatasetAdapter._has_more_prompt([" foo", " bar"]) is False
+
+
+# ── tests for the 3.4 → M → B read_member flow ─────────────────────────────
+
+
+def test_is_browse_chrome_filters_title_command_dividers():
+    chrome_examples = [
+        "  BROWSE    ADCDC.TEST(MEM) - 01.00     Line 00000000 Col 001 080",
+        " Command ===>                            Scroll ===> CSR",
+        " ********************************* Top of Data ************************",
+        " ****************************** Bottom of Data ************************",
+        "",
+        " ----+----1----+----2----+----3----+----4----+----5",
+        "  Menu  Utilities  Compilers  Options  Help",
+        " F1=Help      F3=Exit",
+    ]
+    for line in chrome_examples:
+        assert IspfDatasetAdapter._is_browse_chrome(line), f"should be chrome: {line!r}"
+
+
+def test_is_browse_chrome_passes_data():
+    data_examples = [
+        " //ISPFPROC JOB MSGCLASS=H",
+        " //         EXEC PGM=IEFBR14",
+        "       IF X = 1 THEN",
+        "         PERFORM 1000-INIT",
+    ]
+    for line in data_examples:
+        assert not IspfDatasetAdapter._is_browse_chrome(line), f"should be data: {line!r}"
+
+
+def test_extract_browse_data_lines_keeps_only_data():
+    rows = [
+        "  BROWSE    ADCDC.TEST(M) - 01.00  Line 00000000 Col 001 080",
+        " Command ===>                       Scroll ===> CSR",
+        " ********************************* Top of Data **********************",
+        " //ISPFPROC JOB MSGCLASS=H",
+        " //         EXEC PGM=IEFBR14",
+        " ****************************** Bottom of Data **********************",
+    ]
+    out: list[str] = []
+    IspfDatasetAdapter._extract_browse_data_lines(rows, out)
+    assert out == [
+        " //ISPFPROC JOB MSGCLASS=H",
+        " //         EXEC PGM=IEFBR14",
+    ]
+
+
+def test_at_browse_bottom_detects_marker():
+    assert IspfDatasetAdapter._at_browse_bottom([" Bottom of Data "]) is True
+    assert IspfDatasetAdapter._at_browse_bottom([" END OF DATA "]) is True
+    assert IspfDatasetAdapter._at_browse_bottom([" Top of Data"]) is False
+    assert IspfDatasetAdapter._at_browse_bottom([" //JOB DATA"]) is False
+
+
+def test_find_row_with_exact_dataset():
+    rows = [
+        "DSLIST - Data Sets Matching ADCDC.*",
+        "Command ===>",
+        "   Command - Enter / to select action",
+        "   ADCDC.NEWFILE",
+        "   ADCDC.SOURCE.COBOL",
+        "   OTHER.PROJ",
+    ]
+    assert IspfDatasetAdapter._find_row_with(rows, "ADCDC.SOURCE.COBOL", exact_dataset=True) == 5
+    assert IspfDatasetAdapter._find_row_with(rows, "ADCDC.NEWFILE", exact_dataset=True) == 4
+    assert IspfDatasetAdapter._find_row_with(rows, "MISSING.DS", exact_dataset=True) is None
+
+
+def test_find_row_with_exact_member():
+    rows = [
+        " Menu  Functions  Confirm",
+        "  MEMBER   VV.MM  CREATED",
+        "   PAY001  01.00  2026/01/01",
+        "   TAX002  01.00  2026/01/01",
+    ]
+    assert IspfDatasetAdapter._find_row_with(rows, "PAY001", exact_member=True) == 3
+    assert IspfDatasetAdapter._find_row_with(rows, "TAX002", exact_member=True) == 4
+    assert IspfDatasetAdapter._find_row_with(rows, "NOPE", exact_member=True) is None
+
+
+def test_find_row_with_member_underscore_field():
+    """ISPF DSLIST member panel renders line-command field as underscores."""
+    rows = [
+        "DSLIST            ADCD.Z110S.PROCLIB                     Row 00001 of 00101",
+        "           Name     Prompt       Size   Created          Changed          ID",
+        "  _________ ARCHJCL                  69  2009/05/11  2009/05/11 22:37  IBMUSER",
+        "  _________ CAJCL                    76  2009/05/11  2009/05/11 22:37  IBMUSER",
+    ]
+    assert IspfDatasetAdapter._find_row_with(rows, "ARCHJCL", exact_member=True) == 3
+    assert IspfDatasetAdapter._find_row_with(rows, "CAJCL", exact_member=True) == 4
+    assert IspfDatasetAdapter._find_row_with(rows, "MISSING", exact_member=True) is None
+
+
+def test_screen_says_empty_member_list():
+    assert IspfDatasetAdapter._screen_says_empty_member_list([" NO MEMBERS in PDS "]) is True
+    assert IspfDatasetAdapter._screen_says_empty_member_list([" EMPTY DATA SET"]) is True
+    assert IspfDatasetAdapter._screen_says_empty_member_list([" 5 members listed"]) is False
