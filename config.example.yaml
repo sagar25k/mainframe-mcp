@@ -48,3 +48,12 @@ git:
 logging:
   level: INFO
   path: "./logs/mainframe-mcp.log"
+
+dataset:
+  # Transport for dataset read operations.
+  #   ispf - scrape ISPF panels via TN3270 (works on any reachable host)
+  #   ftp  - use z/OS FTP server (faster, requires port 21 reachable)
+  transport: ispf
+  fallback_to_ispf: true
+  ftp_reachability_timeout: 4.0
+  max_scrape_pages: 200

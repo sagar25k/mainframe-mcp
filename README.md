@@ -493,26 +493,49 @@ Confirmed:
 - Audit log `logs/audit.sqlite` contains rows for every tool call with no plaintext passwords.
 - Disconnecting and reconnecting works without restarting the MCP server.
 
-### Phase 2 — Dataset reads via FTP
+### Phase 2 — Dataset reads (dual transport: ISPF scrape + FTP)
 
-**Goal:** Browse PDS contents and read members without scraping ISPF.
+**Goal:** Browse PDS contents and read members. Two independent transports are
+implemented because most public ADCD instances only expose TN3270 (port 23) —
+the FTP port is firewalled and unreachable. The active transport is chosen by
+`config.dataset.transport`.
+
+| Transport | When to use | Trade-offs |
+|-----------|-------------|------------|
+| `ispf` (default) | Any reachable host; works against the public ADCD instance | Slower, scrapes ISPF 3.4 and View panels via TN3270, brittle to ISPF panel changes |
+| `ftp` | Local Hercules / corporate z/OS where port 21 is open | Fast, structured responses, but requires reachable z/OS FTP server |
+
+If `transport: ftp` is configured and the FTP control port is unreachable AND
+`dataset.fallback_to_ispf: true` (default), the dispatcher logs a warning and
+silently falls back to the ISPF scrape transport for the remainder of the
+process. Set `fallback_to_ispf: false` to hard-fail instead.
 
 **Deliverables:**
 
 1. **`core/ftp_client.py`** — `MainframeFTP` class:
    - `connect()` — uses same host as TN3270, port 21, same RACF credentials.
-   - `list_datasets(pattern)` — equivalent of TSO `LISTCAT LEVEL(...)`.
-   - `list_members(pds)` — directory listing of a PDS.
-   - `read_member(pds_member)` — returns text content (ASCII-translated by z/OS FTP server).
-   - `get_dataset_info(name)` — DCB attributes.
-2. **`tools/dataset_tools.py`** — `list_datasets`, `list_members`, `read_member`, `get_dataset_info`. All read-only, no scope restrictions on reads (reading is always safe).
-3. **Register tools in `servers/read_server.py`.**
+   - `list_datasets(pattern)` / `list_members(pds)` / `read_member(pds_member)` / `get_dataset_info(name)`.
+   - Module-level `is_ftp_reachable(host, port, timeout)` for the dispatcher's probe.
+2. **`core/ispf_dataset.py`** — `IspfDatasetAdapter` exposing the same surface
+   via ISPF 3.4 navigation and View-panel scraping. Reuses the existing
+   `MainframeSession`.
+3. **`core/dataset_transport.py`** — `DatasetDispatcher` resolves the active
+   backend on first use, performs the FTP reachability probe, and applies the
+   fallback policy.
+4. **`tools/dataset_tools.py`** — `list_datasets`, `list_members`, `read_member`,
+   `get_dataset_info`. All read-only; no scope restrictions on reads.
+5. **Register tools in `servers/read_server.py`.**
 
 **Acceptance criteria:**
 
-- "List the COBOL members in ADCDB.SOURCE.COBOL" returns a member list.
-- "Read PAY001 and explain it" returns the COBOL source and a sensible explanation.
-- Reading a non-existent member returns a clean error, not a crash.
+- With `transport: ispf` (default) against the live ADCD host:
+  - "List datasets matching ADCDC.*" returns at least the user's own datasets.
+  - "List the members of ADCD.Z110S.PROCLIB" returns a member list.
+  - "Read PROCLIB(ISPFPROC) and explain it" returns the JCL text.
+  - Reading a non-existent member returns a clean `ERROR: member not found:` string, not a crash.
+- With `transport: ftp` against a host with port 21 open, the same prompts work via FTP.
+- With `transport: ftp` against a host with port 21 closed and `fallback_to_ispf: true`,
+  the dispatcher logs a warning and the same prompts still succeed via the ISPF path.
 
 ### Phase 3 — Write operations with Git + FTP + three-tier autonomy
 

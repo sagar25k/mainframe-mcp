@@ -19,6 +19,8 @@ from .core.exceptions import (
     ScreenTimeout,
     SessionError,
 )
+from .core.dataset_transport import DatasetDispatcher
+from .core.ftp_client import MainframeFTP
 from .core.session import MainframeSession
 from .safety.abend_state import AbendLockoutState
 from .safety.rate_limiter import TokenBucket
@@ -32,6 +34,8 @@ F = TypeVar("F", bound=Callable[..., str])
 class Runtime:
     cfg: Config
     session: MainframeSession
+    ftp: MainframeFTP
+    datasets: DatasetDispatcher
     audit: AuditLog
     rate_limiter: TokenBucket
     abend_state: AbendLockoutState
@@ -45,10 +49,20 @@ def get_runtime() -> Runtime:
     if _runtime is None:
         cfg = load_config()
         session = MainframeSession(cfg)
+        ftp = MainframeFTP(cfg)
+        datasets = DatasetDispatcher(cfg, session, ftp)
         audit = AuditLog(cfg.safety.audit_log_path, cfg.userid)
         bucket = TokenBucket(cfg.rate_limits.calls_per_minute, cfg.rate_limits.burst)
         lockout = AbendLockoutState(cfg.safety.abend_lockout_calls)
-        _runtime = Runtime(cfg=cfg, session=session, audit=audit, rate_limiter=bucket, abend_state=lockout)
+        _runtime = Runtime(
+            cfg=cfg,
+            session=session,
+            ftp=ftp,
+            datasets=datasets,
+            audit=audit,
+            rate_limiter=bucket,
+            abend_state=lockout,
+        )
         atexit.register(_shutdown)
     return _runtime
 
@@ -59,6 +73,10 @@ def _shutdown() -> None:
         return
     try:
         _runtime.session.disconnect()
+    except Exception:
+        pass
+    try:
+        _runtime.ftp.close()
     except Exception:
         pass
     try:

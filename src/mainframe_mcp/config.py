@@ -64,6 +64,14 @@ class LoggingCfg:
 
 
 @dataclass(slots=True)
+class DatasetCfg:
+    transport: str = "ispf"        # "ispf" | "ftp"
+    fallback_to_ispf: bool = True   # when transport=ftp, auto-fallback if port unreachable
+    ftp_reachability_timeout: float = 4.0
+    max_scrape_pages: int = 200     # safety cap on F8 scroll iterations
+
+
+@dataclass(slots=True)
 class Config:
     mainframe: MainframeCfg = field(default_factory=MainframeCfg)
     session: SessionCfg = field(default_factory=SessionCfg)
@@ -72,6 +80,7 @@ class Config:
     rate_limits: RateLimitCfg = field(default_factory=RateLimitCfg)
     git: GitCfg = field(default_factory=GitCfg)
     logging: LoggingCfg = field(default_factory=LoggingCfg)
+    dataset: DatasetCfg = field(default_factory=DatasetCfg)
     userid: str = ""
     mode: str = "READ"
     debug: bool = False
@@ -116,6 +125,7 @@ def load_config(path: str | None = None) -> Config:
     cfg.rate_limits = _build_section(RateLimitCfg, data.get("rate_limits", {}))
     cfg.git = _build_section(GitCfg, data.get("git", {}))
     cfg.logging = _build_section(LoggingCfg, data.get("logging", {}))
+    cfg.dataset = _build_section(DatasetCfg, data.get("dataset", {}))
 
     if host := os.environ.get("MAINFRAME_HOST"):
         cfg.mainframe.host = host

@@ -6,7 +6,7 @@ from mcp.server.fastmcp import FastMCP
 from .. import configure_logging
 from ..config import load_config
 from ..runtime import get_runtime
-from ..tools import nav_tools, screen_tools, session_tools
+from ..tools import dataset_tools, nav_tools, screen_tools, session_tools
 
 INSTRUCTIONS = """\
 Read-only mainframe access via TN3270. Default-on server.
@@ -46,6 +46,12 @@ def _register(mcp: FastMCP) -> None:
     mcp.tool()(nav_tools.send_keys)
     mcp.tool()(nav_tools.wait_for_text)
     mcp.tool()(nav_tools.wait_for_screen_change)
+
+    # datasets (FTP, read-only)
+    mcp.tool()(dataset_tools.list_datasets)
+    mcp.tool()(dataset_tools.list_members)
+    mcp.tool()(dataset_tools.read_member)
+    mcp.tool()(dataset_tools.get_dataset_info)
 
 
 def build_server() -> FastMCP:

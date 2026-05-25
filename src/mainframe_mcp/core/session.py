@@ -176,7 +176,9 @@ class MainframeSession:
                 break
 
             # Skip past PROC / ACCT messages → wait for TSO READY or any ISPF panel.
-            for _ in range(10):
+            # "RECONNECT SUCCESSFUL" is only a partial signal: another ENTER may be
+            # needed to reach the actual ISPF panel or TSO READY beneath it.
+            for _ in range(20):
                 try:
                     client.waitForField()
                 except Exception:
@@ -191,6 +193,26 @@ class MainframeSession:
                 time.sleep(self._cfg.session.keystroke_delay)
             else:
                 raise LoginError("logon never reached READY/ISPF")
+
+            # If the reconnect landed on a stale TSO recovery prompt (from a prior
+            # session that died mid-command), abort it with PA1 so callers find a
+            # clean state.
+            for _ in range(4):
+                screen = client.getScreen() or ""
+                upper = screen.upper()
+                if (
+                    "REENTER THIS OPERAND" in upper
+                    or "IKJ56700A ENTER" in upper
+                    or "IKJ56702I INVALID" in upper
+                ):
+                    client.sendPA(1)
+                    time.sleep(0.4)
+                    try:
+                        client.waitForField()
+                    except Exception:
+                        pass
+                    continue
+                break
 
             return f"logged in as {userid}"
 
