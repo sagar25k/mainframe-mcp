@@ -29,12 +29,15 @@ _MEMBER_NAME_RE = re.compile(r"^[A-Z@#$][A-Z0-9@#$]{0,7}$")
 _PDS_MEMBER_RE = re.compile(r"^([A-Z0-9@#$.]+)\(([A-Z0-9@#$]+)\)$", re.IGNORECASE)
 
 _NOT_FOUND_MARKERS = (
-    "ENTRY ", " NOT FOUND",
+    "DATA SET NOT FOUND",
+    "MEMBER NOT FOUND",
     "NOT IN CATALOG",
     "NOTHING FOUND",
-    "MEMBER NOT FOUND",
     "NO DATA SET NAMES FOUND",
-    "DATA SET NOT FOUND",
+    "ENTRY NOT FOUND",
+    "IDC3012I",          # IDCAMS: dataset not found
+    "IKJ56228I",         # TSO: data set not found
+    "IKJ56649I",         # TSO: member not found
 )
 _MORE_PROMPT = "***"
 _TSO_READY_LINE = "READY"
@@ -68,39 +71,129 @@ class IspfDatasetAdapter:
         return self._extract_member_names(output)
 
     def read_member(self, pds_member: str) -> str:
-        """Read a PDS member via ISPF View. PRINTDS routes to JES on z/OS 1.10
-        rather than the terminal, so we drive the View Entry Panel directly and
-        scrape the resulting Browse-style content.
+        """Read a PDS member via TSO BROWSE → ISPEXEC fallback chain.
+
+        Three strategies in order:
+          1. TSO ``ISPSTART CMD(BROWSE 'ds(member)')`` from a fresh READY prompt.
+             Opens an ISPF Browse panel; F8 paginate, F3 exit.
+          2. From inside ISPF, option ``6`` + ``ISPEXEC BROWSE``.
+          3. Last resort: ISPF View Entry Panel with Tab navigation (brittle).
+
+        The ISPF Browse panel ALWAYS prefixes each content row with a 6-digit
+        line number, so scraping is unambiguous once we reach it.
         """
         ds, member = self._split_pds_member(pds_member)
+        dsn_member = f"'{ds}({member})'"
         with self._lock:
             self._session.ensure_connected()
-            self._ensure_at_ispf_primary()
-            self._session.send_text("=1")
-            self._session.send_aid("ENTER")
-            if not self._session.wait_for_text("View Entry Panel", timeout=8):
-                raise RuntimeError("did not reach View Entry Panel")
-            self._fill_view_entry_name(f"{ds}({member})")
-            self._session.send_aid("ENTER")
-            time.sleep(0.8)
-            try:
-                self._session.send_aid("ENTER")  # dismiss any warning popup
-            except Exception:
-                pass
-            time.sleep(0.4)
-            rows = normalize_screen(self._session.get_raw_screen())
-            joined = " ".join(rows).upper()
-            if self._mentions_not_found(rows) or "MEMBER" in joined and "NOT FOUND" in joined:
-                self._session.send_aid("PF3")
+            content_lines = self._try_read_via_ispstart(dsn_member)
+            if not content_lines:
+                content_lines = self._try_read_via_option6(dsn_member)
+            if not content_lines:
+                content_lines = self._try_read_via_view_entry(ds, member)
+            if not content_lines:
+                # Last screen may indicate not-found; surface as DatasetNotFound.
+                rows = normalize_screen(self._session.get_raw_screen())
+                if self._mentions_not_found(rows):
+                    self._return_to_ispf_primary()
+                    raise DatasetNotFound(pds_member)
                 self._return_to_ispf_primary()
-                raise DatasetNotFound(pds_member)
-            content_lines: list[str] = []
-            self._collect_browse_content(content_lines)
-            # Exit View → entry panel → primary
-            self._session.send_aid("PF3")
-            time.sleep(0.3)
+                raise RuntimeError(
+                    f"could not browse {pds_member} via ISPSTART, option 6, or View Entry"
+                )
         self._return_to_ispf_primary()
         return "\n".join(content_lines)
+
+    def _try_read_via_ispstart(self, dsn_member: str) -> list[str]:
+        """Strategy 1: drop to TSO READY, run ISPSTART CMD(BROWSE ...)."""
+        try:
+            self._ensure_at_tso_ready()
+        except Exception:
+            return []
+        client = self._session._client
+        assert client is not None
+        client.sendText(f"ISPSTART CMD(BROWSE {dsn_member})")
+        client.sendEnter()
+        time.sleep(1.5)
+        try:
+            client.waitForField()
+        except Exception:
+            pass
+        rows = normalize_screen(client.getScreen() or "")
+        joined = " ".join(rows).upper()
+        if "COMMAND ISPSTART NOT FOUND" in joined or "INVALID" in joined and "ISPSTART" in joined:
+            return []
+        if self._mentions_not_found(rows):
+            return []
+        # Expect a BROWSE-style panel now.
+        out: list[str] = []
+        self._collect_browse_content(out)
+        # Exit BROWSE then ISPF.
+        self._session.send_aid("PF3")
+        time.sleep(0.4)
+        self._session.send_aid("PF3")
+        time.sleep(0.4)
+        return out
+
+    def _try_read_via_option6(self, dsn_member: str) -> list[str]:
+        """Strategy 2: from ISPF Primary, =6 + ISPEXEC BROWSE."""
+        try:
+            self._ensure_at_ispf_primary()
+        except Exception:
+            return []
+        self._session.send_text("=6")
+        self._session.send_aid("ENTER")
+        time.sleep(0.6)
+        client = self._session._client
+        assert client is not None
+        client.sendText(f"ISPEXEC BROWSE DATASET({dsn_member})")
+        client.sendEnter()
+        time.sleep(1.5)
+        try:
+            client.waitForField()
+        except Exception:
+            pass
+        rows = normalize_screen(client.getScreen() or "")
+        joined = " ".join(rows).upper()
+        if "INVALID" in joined and "ISPEXEC" in joined:
+            self._session.send_aid("PF3")
+            return []
+        if self._mentions_not_found(rows):
+            self._session.send_aid("PF3")
+            return []
+        out: list[str] = []
+        self._collect_browse_content(out)
+        self._session.send_aid("PF3")
+        time.sleep(0.4)
+        self._session.send_aid("PF3")
+        time.sleep(0.4)
+        return out
+
+    def _try_read_via_view_entry(self, ds: str, member: str) -> list[str]:
+        """Strategy 3 (legacy): drive the View Entry Panel via Tab navigation."""
+        try:
+            self._ensure_at_ispf_primary()
+        except Exception:
+            return []
+        self._session.send_text("=1")
+        self._session.send_aid("ENTER")
+        if not self._session.wait_for_text("View Entry Panel", timeout=8):
+            return []
+        try:
+            self._fill_view_entry_name(f"{ds}({member})")
+        except Exception:
+            return []
+        self._session.send_aid("ENTER")
+        time.sleep(0.8)
+        rows = normalize_screen(self._session.get_raw_screen())
+        if self._mentions_not_found(rows):
+            self._session.send_aid("PF3")
+            return []
+        out: list[str] = []
+        self._collect_browse_content(out)
+        self._session.send_aid("PF3")
+        time.sleep(0.4)
+        return out
 
     def _fill_view_entry_name(self, value: str) -> None:
         """Use moveToFirstInputField + Tab to land on the Name field, then type."""
