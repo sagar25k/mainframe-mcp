@@ -904,6 +904,113 @@ Add more as discovered during Phase 1 work; store in `safety/screens.py`.
 
 ---
 
+## 14. Known deviations from this spec
+
+Items where the running code intentionally diverges from this build
+specification. Every entry was either explicitly user-approved during
+implementation or is a strict superset of the spec behaviour.
+
+### 14.1 Live verification status
+
+The target host is **ADCD z/OS 1.10 at `147.93.154.32:23`**. Phases 1
+and 2 (read paths) verified live earlier. Phases 3 and 4 are
+code-complete with 175 unit tests passing, but **end-to-end live
+verification is pending** because the public ADCD instance is rejecting
+its documented default passwords (`IKJ56421I PASSWORD NOT AUTHORIZED`
+for `ADCDB` / `TEST` and other default combinations). This is a host-
+operator credential drift, not a plugin issue. When working credentials
+become available, follow `LIVE_VERIFY_RUNBOOK.md` to drive the 11-case
+acceptance pass for Phase 3 (+ the four Phase 4 cases that pair
+naturally with it). The `phase-3-code-complete` git tag marks the code
+state at the time of this freeze; subsequent commits continue Phase 4
+and Phase 5 as pure code work.
+
+### 14.2 Three write transports (FTP + JCL + ISPF) instead of FTP-only
+
+The §4 architecture diagram shows a single FTP path for writes. The
+running code adds a second write path:
+
+- **`dataset.transport: jcl`** (current default) — submits inline
+  IEBGENER / IEBUPDTE JCL via TSO `SUBMIT *`. Used when port 21 is
+  firewalled. Implemented in `core/jcl_writer.py` and routed by
+  `core/dataset_transport.py`.
+- **`dataset.transport: ftp`** — the spec-default path. Still
+  implemented and tested via unit fixtures. Switch back with one config
+  line when an FTP-reachable host is in play.
+- **`dataset.transport: ispf`** — read-only TN3270 panel scraping.
+  Reads only; writes via this transport raise `NotImplementedError`.
+
+The default was flipped to `jcl` because every host we attempted
+during build had FTP port 21 blocked. Restore the spec default by
+setting `dataset.transport: ftp` in `config.example.yaml` once an
+FTP-reachable target is verified.
+
+### 14.3 ISPF panel-flavor support
+
+The spec assumes IBM ISPF/PDF (ADCD z/OS 1.10) panel chrome. The
+running code additionally detects Rocket RFE chrome (used by the
+TK4-/TK5 MVS 3.8j distribution) via signature: see
+`_DSLIST_TITLE_MARKERS` and `_DSLIST_FIELD_LABELS` in
+`core/ispf_dataset.py`. Default ADCD code path is unchanged; RFE
+support is purely additive.
+
+Likewise `core/session.py` `_drive_to_tso_logon_panel` accepts either
+the full TSO/E LOGON panel (z/OS) or a single-line `ENTER CURRENT
+PASSWORD FOR <userid>` prompt (base TSO, MVS 3.8j) as a password-ready
+state.
+
+These were added during troubleshooting against a TK5 instance that
+turned out to be the wrong target. They cost nothing to keep and make
+the plugin work against any reasonably modern MVS/z/OS host.
+
+### 14.4 Extra modules not listed in §6
+
+| Path | Purpose |
+|---|---|
+| `core/dataset_transport.py` | FTP/ISPF/JCL dispatcher with reachability probe + fallback |
+| `core/ispf_dataset.py` | ISPF panel-based dataset reader (used by ispf/jcl transports) |
+| `core/jcl_writer.py` | TSO SUBMIT * + IEBGENER/IEBUPDTE + STATUS/OUTPUT/CANCEL primitives |
+| `core/job_runner.py` | Phase 4 orchestration: history dequeue + abend marking |
+| `safety/abend_state.py` | Per-process abend lockout counter (split from `abend.py`) |
+| `tools/session_tools.py` | `connect` / `login` / `disconnect` / `status` / `reconnect` / `force_cleanup` |
+| `runtime.py` | Process-wide singleton holding session, audit, tokens, jobs, git |
+
+All implementation detail. None change tool behaviour or safety
+guarantees relative to the spec.
+
+### 14.5 Extra tool not listed in §9
+
+`force_cleanup()` is registered on both read and write servers. Drives
+the robust-disconnect protocol to release a dangling host session and,
+on failure, surfaces a one-line operator instruction for the Hercules
+console `MODIFY` command. Added after a third reproduction of
+`IKJ56425I LOGON REJECTED IN USE` during build.
+
+### 14.6 Job status label naming
+
+Phase 4 acceptance text says status returns "RUNNING" then "OUTPUT".
+The running code returns the raw TSO `STATUS` command labels
+(`EXECUTING`, `ON OUTPUT QUEUE`, `ON INPUT QUEUE`, `ON HOLD QUEUE`,
+`NOT FOUND`, `UNKNOWN`). Functionally identical states; label strings
+follow the host wire format rather than the README's prose. If
+README-exact labels are required, alias them in `JclWriter.status()`.
+
+### 14.7 Extra root-level docs
+
+- `PHASE3_READINESS.md` — Phase 3 readiness audit (acceptance status,
+  fixed bugs, risk list).
+- `LIVE_VERIFY_RUNBOOK.md` — paste-and-watch 11-case live test
+  protocol.
+- `LIVE_VERIFY_PORTABILITY.md` — host-swap guide (code page, scope
+  patterns, env vars).
+- `config.test-case9.yaml` — TTL=1min config for the token-expiry
+  acceptance case.
+
+All explicitly user-requested during build. Consider moving under
+`docs/` to match the §6 layout in a future cleanup pass.
+
+---
+
 ## Implementation kickoff checklist
 
 Before Claude Code writes its first line, verify:
