@@ -4,11 +4,14 @@ from __future__ import annotations
 import atexit
 import functools
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, TypeVar
+
+from pathlib import Path
 
 from .audit import AuditLog
 from .config import Config, load_config
+from .core.baselines import BaselineStore, FrameAction
 from .core.exceptions import (
     AbendLockout,
     LoginError,
@@ -45,6 +48,11 @@ class Runtime:
     git: GitHelper
     tokens: TokenStore
     jobs: JobRunner
+    baselines: BaselineStore
+    # Last 3270 action (AID key or typed text) issued by any nav/session
+    # tool. Phase 5 capture_baseline reads this to pair each recorded
+    # screen with the action that produced it.
+    last_action: FrameAction = field(default_factory=FrameAction.none)
 
 
 _runtime: Runtime | None = None
@@ -63,6 +71,10 @@ def get_runtime() -> Runtime:
         git = GitHelper(cfg)
         tokens = TokenStore(ttl_seconds=cfg.safety.require_confirmation_token_minutes * 60)
         jobs = JobRunner(session, cfg, datasets._ispf)  # share the ispf adapter for TSO READY drive
+        # Baselines live under tests/baselines/ per README §8. Use the
+        # workspace root as a stable anchor when MAINFRAME_CONFIG points
+        # somewhere unusual.
+        baselines = BaselineStore(Path("./tests/baselines"))
         _runtime = Runtime(
             cfg=cfg,
             session=session,
@@ -74,6 +86,7 @@ def get_runtime() -> Runtime:
             git=git,
             tokens=tokens,
             jobs=jobs,
+            baselines=baselines,
         )
         atexit.register(_shutdown)
     return _runtime

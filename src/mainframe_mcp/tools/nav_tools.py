@@ -1,6 +1,7 @@
 """Navigation tools: AID keys + text entry + waits."""
 from __future__ import annotations
 
+from ..core.baselines import FrameAction
 from ..core.screen_parser import format_screen
 from ..runtime import get_runtime, tool_wrapper
 
@@ -11,11 +12,21 @@ def _screen_after() -> str:
     return format_screen(raw)
 
 
+def _record_aid(aid: str) -> None:
+    """Pin the latest AID key to runtime.last_action for Phase 5 capture."""
+    get_runtime().last_action = FrameAction(kind="aid", value=aid)
+
+
+def _record_text(text: str) -> None:
+    get_runtime().last_action = FrameAction(kind="text", value=text)
+
+
 @tool_wrapper("send_enter")
 def send_enter() -> str:
     """Send the ENTER AID key. Returns the resulting screen."""
     rt = get_runtime()
     rt.session.send_aid("ENTER")
+    _record_aid("ENTER")
     return _screen_after()
 
 
@@ -30,6 +41,7 @@ def send_pf(number: int) -> str:
         return f"REFUSED: PF number must be 1-24, got {number}"
     rt = get_runtime()
     rt.session.send_aid(f"PF{number}")
+    _record_aid(f"PF{number}")
     return _screen_after()
 
 
@@ -44,6 +56,7 @@ def send_pa(number: int) -> str:
         return f"REFUSED: PA number must be 1-3, got {number}"
     rt = get_runtime()
     rt.session.send_aid(f"PA{number}")
+    _record_aid(f"PA{number}")
     return _screen_after()
 
 
@@ -52,6 +65,7 @@ def send_clear() -> str:
     """Send the CLEAR AID key. Returns the resulting screen."""
     rt = get_runtime()
     rt.session.send_aid("CLEAR")
+    _record_aid("CLEAR")
     return _screen_after()
 
 
@@ -69,6 +83,7 @@ def send_keys(text: str) -> str:
         return "REFUSED: empty text"
     rt = get_runtime()
     rt.session.send_text(text)
+    _record_text(text)
     return _screen_after()
 
 
