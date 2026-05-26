@@ -33,12 +33,19 @@ VALID_AIDS = {
 class MainframeSession:
     """One persistent TN3270 session, lazy-connected, auto-reconnect on broken pipe."""
 
+    # Hard cap on consecutive password-rejection events per userid per process.
+    # RACF typically revokes a userid after 3 consecutive bad-password attempts;
+    # we stop at 2 so an operator can correct the credential before reaching
+    # the revoke threshold. Reset to 0 on successful login.
+    MAX_PASSWORD_FAILURES = 2
+
     def __init__(self, cfg: Config) -> None:
         self._cfg = cfg
         self._client: Optional[P3270Client] = None  # type: ignore[type-arg]
         self._userid: str = cfg.userid or ""
         self._lock = threading.RLock()
         self._last_screen: str = ""
+        self._password_failures: dict[str, int] = {}
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def _build_client(self) -> P3270Client:  # type: ignore[type-arg]
@@ -128,6 +135,14 @@ class MainframeSession:
     # ── auth ────────────────────────────────────────────────────────────
     def login(self, userid: str) -> str:
         with self._lock:
+            failures = self._password_failures.get(userid, 0)
+            if failures >= self.MAX_PASSWORD_FAILURES:
+                raise LoginError(
+                    f"refusing to retry: {userid} has had {failures} consecutive "
+                    f"password failure(s) this session (cap={self.MAX_PASSWORD_FAILURES}). "
+                    "Verify the credential and restart the process before retrying — "
+                    "another failed attempt risks RACF revoke."
+                )
             if not self._client or not self._client.isConnected():
                 self.connect()
             assert self._client is not None
@@ -186,7 +201,14 @@ class MainframeSession:
                 screen = client.getScreen() or ""
                 upper = screen.upper()
                 if self._login_rejected(upper):
-                    raise LoginError(f"RACF logon rejected for {userid}: see screen")
+                    self._password_failures[userid] = (
+                        self._password_failures.get(userid, 0) + 1
+                    )
+                    raise LoginError(
+                        f"RACF logon rejected for {userid} "
+                        f"(consecutive failures: {self._password_failures[userid]}/"
+                        f"{self.MAX_PASSWORD_FAILURES}): see screen"
+                    )
                 if self._at_tso_ready(upper) or self._inside_ispf(upper):
                     break
                 client.sendEnter()
@@ -214,6 +236,8 @@ class MainframeSession:
                     continue
                 break
 
+            # Reset consecutive-failure counter on success.
+            self._password_failures[userid] = 0
             return f"logged in as {userid}"
 
     # ── login helpers ───────────────────────────────────────────────────
