@@ -22,6 +22,7 @@ from .core.exceptions import (
 from .core.dataset_transport import DatasetDispatcher
 from .core.ftp_client import MainframeFTP
 from .core.git_helper import GitHelper
+from .core.job_runner import JobRunner
 from .core.session import MainframeSession
 from .safety.abend_state import AbendLockoutState
 from .safety.tokens import TokenStore
@@ -43,6 +44,7 @@ class Runtime:
     abend_state: AbendLockoutState
     git: GitHelper
     tokens: TokenStore
+    jobs: JobRunner
 
 
 _runtime: Runtime | None = None
@@ -60,6 +62,7 @@ def get_runtime() -> Runtime:
         lockout = AbendLockoutState(cfg.safety.abend_lockout_calls)
         git = GitHelper(cfg)
         tokens = TokenStore(ttl_seconds=cfg.safety.require_confirmation_token_minutes * 60)
+        jobs = JobRunner(session, cfg, datasets._ispf)  # share the ispf adapter for TSO READY drive
         _runtime = Runtime(
             cfg=cfg,
             session=session,
@@ -70,6 +73,7 @@ def get_runtime() -> Runtime:
             abend_state=lockout,
             git=git,
             tokens=tokens,
+            jobs=jobs,
         )
         atexit.register(_shutdown)
     return _runtime
