@@ -18,7 +18,14 @@ from mcp.server.fastmcp import FastMCP
 from .. import configure_logging
 from ..config import load_config
 from ..runtime import get_runtime
-from ..tools import dataset_tools, nav_tools, screen_tools, session_tools, write_tools
+from ..tools import (
+    dataset_tools,
+    job_tools,
+    nav_tools,
+    screen_tools,
+    session_tools,
+    write_tools,
+)
 
 INSTRUCTIONS = """\
 Read+write mainframe access. Loaded only when MAINFRAME_MODE=WRITE and
@@ -101,6 +108,13 @@ def _register(mcp: FastMCP) -> None:
     mcp.tool()(dataset_tools.list_members)
     mcp.tool()(dataset_tools.read_member)
     mcp.tool()(dataset_tools.get_dataset_info)
+
+    # jobs (full surface: submit + cancel are write-tier)
+    mcp.tool()(job_tools.submit_jcl)
+    mcp.tool()(job_tools.check_job)
+    mcp.tool()(job_tools.fetch_sysout)
+    mcp.tool()(job_tools.list_my_jobs)
+    mcp.tool()(job_tools.cancel_job)
 
     # writes
     mcp.tool()(write_tools.edit_member)
