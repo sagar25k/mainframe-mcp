@@ -404,11 +404,22 @@ class MainframeSession:
         return any(m in upper for m in markers)
 
     def _drive_to_tso_logon_panel(self, userid: str) -> None:
-        """Get from welcome / recovery prompt to the TSO/E LOGON panel."""
+        """Get from welcome / recovery prompt to a password-ready state.
+
+        Accepts both the IBM TSO/E LOGON panel and the older "ENTER CURRENT
+        PASSWORD FOR <userid>" direct prompt as terminal states.
+
+        Host states recognised and handled:
+          * Hercules IPL banner / "INPUT NOT RECOGNIZED" (fresh TK5 connect
+            lands here) → send CLEAR to advance to the VTAM Logon screen.
+          * "Logon ===>" VTAM-style prompt (TK5/MVS 3.8j) → send LOGON <user>.
+          * "ENTER LOGON OR LOGOFF" / IKJ56400A recovery prompt → send LOGON.
+          * Already at password prompt → return immediately.
+        """
         assert self._client is not None
         client = self._client
 
-        for attempt in range(4):
+        for attempt in range(6):
             try:
                 client.waitForField()
             except Exception:
@@ -416,12 +427,23 @@ class MainframeSession:
             screen = client.getScreen() or ""
             upper = screen.upper()
 
-            # The "password-ready" state is either a full TSO/E LOGON panel
-            # (z/OS) or a single-line "ENTER CURRENT PASSWORD FOR <userid>"
-            # prompt (MVS 3.8j / TK5 and older systems). Either accepts a
-            # password as the next input.
             if self._at_password_prompt(upper):
                 return
+
+            # Fresh-boot TK5 / Hercules console banner: ENTER produces
+            # "INPUT NOT RECOGNIZED"; CLEAR advances to the VTAM logon
+            # screen with the "Logon ===>" prompt.
+            if "HERCULES VERSION" in upper or "INPUT NOT RECOGNIZED" in upper:
+                client.clearScreen()
+                time.sleep(0.5)
+                continue
+
+            # VTAM-style Logon prompt (TK5/MVS 3.8j) — send LOGON command.
+            if "LOGON ===>" in upper:
+                client.sendText(f"LOGON {userid}")
+                client.sendEnter()
+                time.sleep(0.5)
+                continue
 
             if "ENTER LOGON OR LOGOFF" in upper or "IKJ56400A" in upper:
                 client.sendText(f"LOGON {userid}")
