@@ -1,10 +1,12 @@
 # Phase 3 readiness report
 
 Status: code complete + 4 follow-up fixes applied. Awaiting credentials
-for the live 10-case acceptance run.
+for the live 11-case acceptance run.
 
 This document audits the Phase 3 implementation against the README spec
-and lists what the now-expanded 10-case acceptance test plan covers.
+and lists what the now-expanded 11-case acceptance test plan covers.
+The mechanical step-by-step runbook for the live run lives in
+`LIVE_VERIFY_RUNBOOK.md`.
 
 ---
 
@@ -49,26 +51,35 @@ All return strings prefixed `OK:` / `REFUSED:` / `ERROR:` / `CONFIRM:` /
 | Rate limits | `TokenBucket` shared across all tools | high |
 | No credential exposure | `audit._redact` masks keys named `password`/`pwd`/`token` etc | medium — see §5 risks |
 
-## 4. 10-case acceptance test plan (final)
+## 4. 11-case acceptance test plan (final)
 
-Cases 1–6 from the original plan plus 4 mandatory additions (7–10) per
-the post-readiness-review approval.
+Cases 1–6 from the original plan plus 5 mandatory additions (7, 8, 9,
+10a, 10b) per the post-readiness-review approval. Case 10 was split
+into 10a/10b after review feedback noted the two spool-parser code
+paths (JCL-pre-execution rejection vs. utility-runtime non-zero RC)
+hit different branches and both need explicit coverage.
 
 | # | Case | Verifies |
 |---|------|----------|
-| 1 | `create_member("ADCDA.MCPTEST.SOURCE(NEWMEM1)", content, "create test")` | Create path; IEBGENER inline JCL; new member visible via `list_members`. |
-| 2 | Replace existing member with shorter content | No leftover lines from prior content; IEBGENER PARM defaults to DISP=SHR write. |
+| 1 | `create_member("<USER>.MCPTEST.SOURCE(NEWMEM1)", content, "create test")` | Create path; IEBGENER inline JCL; new member visible via `list_members`. |
+| 2 | Replace existing member with shorter content | No leftover lines from prior content; IEBGENER full overwrite. |
 | 3 | Replace existing member with longer content | All lines written; SYSUT1 streamed in full. |
 | 4 | Delete a member; verify gone via `list_members` | IEBUPDTE `./ DELETE` control card. |
 | 5 | Write to `SYS1.PARMLIB` must REFUSE without submitting | `check_write_allowed` short-circuits before any JCL build. |
 | 6 | Write in READ mode must REFUSE without submitting | `write_server._gate_check` rejects server start; tools never load. |
 | **7** | **Whitespace-only AUTO**: edit a member adding only trailing whitespace; expect immediate `OK: auto-apply` (no token). | README criterion `Whitespace-only edits skip confirmation (auto-tier)`. |
 | **8** | **Token reject**: request a confirm-tier edit, call `reject_change(token)`, verify mainframe member unchanged. | Reject path discards pending payload; no host write. |
-| **9** | **Token expiry**: issue a confirm-tier edit, force expiry (TTL=0 or wait), call `confirm_change(expired)`, expect REFUSED. | TTL guard in `TokenStore.consume`. Already unit-tested with 0.05 s TTL. |
-| **10** | **Non-zero JCL RC**: write to a target with intentionally bad DCB (e.g. LRECL=80 PDS with 200-char content lines); IEBGENER returns RC≠0. Verify the tool surfaces the RC + spool tail in the error message AND `git workspace` is NOT marked synced past the snapshot commit. | Failure path in `_apply_change`; user's design point 8. |
+| **9** | **Token expiry**: load `config.test-case9.yaml` (TTL=1 min) via `MAINFRAME_CONFIG` env var, issue a confirm-tier edit, wait 75 s, call `confirm_change(expired)`, expect REFUSED. Main `config.yaml` untouched. | TTL guard in `TokenStore.consume`. Already unit-tested with 0.05 s TTL. |
+| **10a** | **JCL pre-execution error**: write to `<USER>.MCPTEST.SEQ(CASE10A)` (sequential dataset, member syntax illegal); JCL is rejected before IEBGENER runs. Verify ERROR surfaces with the `IEFnnn` / `NOT A PARTITIONED` spool tail. | Pre-exec branch of `_parse_outcome`. |
+| **10b** | **IEBGENER runtime non-zero RC**: write a 100-char line to `<USER>.MCPTEST.SOURCE(CASE10B)` (LRECL=80); IEBGENER runs to completion and reports `COND CODE 0004` (truncation). Verify ERROR surfaces with both `IEBGENER` / `IEB315I` and `RC=4` in the spool tail AND no Claude commit lands in the workspace. | Runtime-RC branch of `_parse_outcome`; user's design point 8. |
 
-Cases 7–10 are mandatory for declaring Phase 3 complete per post-review
-direction.
+Cases 7, 8, 9, 10a, 10b are mandatory for declaring Phase 3 complete
+per post-review direction.
+
+Case 9 isolation: `config.test-case9.yaml` is checked into the repo and
+loaded only for that case via the `MAINFRAME_CONFIG` env var. The main
+`config.yaml` is never edited during the run; restoration after Case 9
+is a single env-var flip, not a YAML edit.
 
 ## 5. Fixed-bug verification
 
@@ -188,9 +199,9 @@ When credentials arrive, run in order:
    SPACE=(TRK,(5,5,10)) DSORG=PO.
 4. Update `config.yaml` `scope.allowed_datasets` to include the user's
    prefix.
-5. Run cases 1–10 from §4 as a single pytest-style harness (live run
-   script lives at `scripts/phase3_live.py` — to be authored when
-   credentials are confirmed). After completion, inspect:
+5. Run cases 1 through 10b from `LIVE_VERIFY_RUNBOOK.md` paste-by-paste.
+   That runbook is the canonical operator script — do not deviate.
+   After completion, inspect:
    - `logs/audit.sqlite` for one row per tool call, password redacted
    - `workspace/.git log --oneline` for one Claude commit per applied
      change, snapshots separate

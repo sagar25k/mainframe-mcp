@@ -1,0 +1,71 @@
+# Live-verify Case 9 config — token TTL forced to 1 minute.
+#
+# Loaded only during Case 9 of LIVE_VERIFY_RUNBOOK.md via the
+# MAINFRAME_CONFIG env var. The main config.yaml is NOT touched.
+#
+# After Case 9 completes, reset MAINFRAME_CONFIG back to
+# d:\mainframe_mcp\config.yaml — that single env-var flip is the only
+# restoration step.
+
+mainframe:
+  host: 147.93.154.32
+  port: 23
+  tls: false
+  model: "3279-2"
+  code_page: cp037
+  s3270_path: "C:\\Program Files\\wc3270\\"
+
+session:
+  connect_timeout: 30
+  keystroke_delay: 0.3
+  screen_change_timeout: 10
+
+scope:
+  # Inherits the same allow-list as the main config so Case 9 can edit
+  # the same test member it built in Case 7.
+  allowed_datasets:
+    - "ADCDA.*"
+    - "ADCDB.*"
+    - "ADCDC.*"
+    - "STUDENT.*"
+  forbidden_patterns:
+    - "SYS1.*"
+    - "SYS2.*"
+    - "*.LINKLIB"
+    - "*.LPALIB"
+    - "ADCD.*"
+  read_only_patterns:
+    - "*.PROD.*"
+  suggest_only_patterns:
+    - "*.SECURITY.*"
+    - "*.AUDIT.*"
+    - "*.PAYROLL.CALC.*"
+
+safety:
+  default_mode: WRITE
+  # Forced low TTL for the expiry verification. 1 minute > the 75-second
+  # wait window plus a small clock-skew buffer.
+  require_confirmation_token_minutes: 1
+  abend_lockout_calls: 5
+  audit_log_path: "./logs/audit.sqlite"
+  audit_retention_days: 30
+
+rate_limits:
+  calls_per_minute: 60
+  burst: 10
+
+git:
+  workspace_path: "./workspace"
+  auto_commit: true
+  commit_author_name: "mainframe-mcp"
+  commit_author_email: "noreply@local"
+
+logging:
+  level: INFO
+  path: "./logs/mainframe-mcp.log"
+
+dataset:
+  transport: jcl
+  fallback_to_ispf: true
+  ftp_reachability_timeout: 4.0
+  max_scrape_pages: 200
