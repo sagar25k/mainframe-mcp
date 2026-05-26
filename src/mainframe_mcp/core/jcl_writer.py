@@ -230,6 +230,133 @@ class JclWriter:
         self._ensure_at_ready = ensure_at_ready
 
     # ── submit ─────────────────────────────────────────────────────────
+    def submit_dsn(self, pds_member: str) -> str:
+        """Submit a JCL member that already lives on the host.
+
+        Issues ``SUBMIT 'pds(member)'`` at TSO READY. Faster than the inline
+        ``SUBMIT *`` path because no JCL streaming is needed; preferred for
+        Phase 4 ``submit_jcl`` tool. Returns the JES job ID parsed from the
+        ``JOB <jobname>(JOBnnnnn) SUBMITTED`` message.
+        """
+        self._ensure_at_ready()
+        client = self._session._client
+        assert client is not None
+        target = pds_member.strip().strip("'")
+        client.sendText(f"SUBMIT '{target}'")
+        client.sendEnter()
+        time.sleep(0.6)
+        try:
+            client.waitForField()
+        except Exception:
+            pass
+
+        for _ in range(8):
+            screen = client.getScreen() or ""
+            m = _JOBID_RE.search(screen)
+            if m:
+                return m.group(2)
+            upper = screen.upper()
+            if "NOT IN CATALOG" in upper or "NOT FOUND" in upper:
+                raise JclSubmitError(
+                    f"SUBMIT '{target}': dataset/member not found.\n{screen[:1500]}"
+                )
+            if "JCL ERROR" in upper or "IKJ56700A" in upper:
+                raise JclSubmitError(
+                    f"SUBMIT '{target}': host rejected.\n{screen[:1500]}"
+                )
+            client.sendEnter()
+            time.sleep(0.3)
+            try:
+                client.waitForField()
+            except Exception:
+                pass
+        raise JclSubmitError(
+            f"SUBMIT '{target}': did not return a job id; last screen:\n{screen[:1500]}"
+        )
+
+    def cancel(self, jobid_or_name: str) -> str:
+        """TSO ``CANCEL`` command. Returns the post-cancel screen tail for diagnostics.
+
+        Accepts a job id (``JOB01234``) or a jobname; the TSO command accepts
+        either. Errors raise ``JclSubmitError``.
+        """
+        self._ensure_at_ready()
+        client = self._session._client
+        assert client is not None
+        target = jobid_or_name.strip()
+        client.sendText(f"CANCEL {target}")
+        client.sendEnter()
+        time.sleep(0.6)
+        try:
+            client.waitForField()
+        except Exception:
+            pass
+        screen = client.getScreen() or ""
+        upper = screen.upper()
+        if "JOB NOT FOUND" in upper or "INVALID" in upper and "JOB" in upper:
+            raise JclSubmitError(f"CANCEL {target}: job not found or invalid.\n{screen[:1500]}")
+        return screen
+
+    def list_my_jobs(self) -> list[tuple[str, str]]:
+        """Return ``[(jobid, status), ...]`` from ``STATUS`` (no jobid).
+
+        TSO ``STATUS`` without arguments lists all jobs owned by the current
+        userid. Output is one job per line like::
+
+            IKJ56211I JOB W00ABCDE(JOB01234) ON OUTPUT QUEUE
+
+        Each status string is mapped through the same set used by
+        :meth:`status`; unknown lines are skipped.
+        """
+        self._ensure_at_ready()
+        client = self._session._client
+        assert client is not None
+        client.sendText("STATUS")
+        client.sendEnter()
+        time.sleep(0.5)
+        try:
+            client.waitForField()
+        except Exception:
+            pass
+
+        out: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        rows: list[str] = []
+        last_sig: str | None = None
+        for _ in range(self._cfg.dataset.max_scrape_pages):
+            screen = client.getScreen() or ""
+            page = normalize_screen(screen)
+            sig = "|".join(r.rstrip() for r in page)
+            if sig == last_sig:
+                break
+            rows.extend(page)
+            last_sig = sig
+            joined = " ".join(line.rstrip() for line in page).rstrip()
+            if joined.endswith("***"):
+                client.sendEnter()
+                time.sleep(0.3)
+                continue
+            if any(r.strip() == "READY" for r in page):
+                break
+            client.sendEnter()
+            time.sleep(0.25)
+
+        for line in rows:
+            m = _JOBID_RE.search(line)
+            if not m:
+                continue
+            jobid = m.group(2)
+            if jobid in seen:
+                continue
+            status_label = "UNKNOWN"
+            for pattern, label in _STATUS_MARKERS:
+                if pattern.search(line):
+                    status_label = label
+                    break
+            seen.add(jobid)
+            out.append((jobid, status_label))
+        return out
+
     def submit_jcl(self, jcl_text: str) -> str:
         """Return the JES job ID (e.g. ``JOB01234``) after successful submit."""
         self._ensure_at_ready()
