@@ -65,7 +65,7 @@ class LoggingCfg:
 
 @dataclass(slots=True)
 class DatasetCfg:
-    transport: str = "ispf"        # "ispf" | "ftp"
+    transport: str = "jcl"          # "jcl" | "ispf" | "ftp"
     fallback_to_ispf: bool = True   # when transport=ftp, auto-fallback if port unreachable
     ftp_reachability_timeout: float = 4.0
     max_scrape_pages: int = 200     # safety cap on F8 scroll iterations

@@ -43,7 +43,7 @@ class DatasetDispatcher:
     def _resolve(self) -> DatasetBackend:
         if self._active is not None:
             return self._active
-        choice = (self._cfg.dataset.transport or "ispf").lower()
+        choice = (self._cfg.dataset.transport or "jcl").lower()
         if choice == "ftp":
             if is_ftp_reachable(
                 self._cfg.mainframe.host,
@@ -54,17 +54,24 @@ class DatasetDispatcher:
                 self._active_name = "ftp"
             elif self._cfg.dataset.fallback_to_ispf:
                 logger.warning(
-                    "dataset.transport=ftp but FTP port unreachable; falling back to ISPF scrape"
+                    "dataset.transport=ftp but FTP port unreachable; "
+                    "falling back to JCL+SUBMIT writes / ISPF scrape reads"
                 )
                 self._active = self._ispf
-                self._active_name = "ispf"
+                self._active_name = "jcl"
             else:
                 raise RuntimeError(
                     f"FTP unreachable on {self._cfg.mainframe.host}:21 and fallback_to_ispf is false"
                 )
-        else:
+        elif choice in ("ispf", "jcl"):
+            # ISPF backend handles all four operations: reads via TSO LISTC /
+            # LISTDS / ISPF 3.4 BROWSE, writes via JCL + SUBMIT *.
             self._active = self._ispf
-            self._active_name = "ispf"
+            self._active_name = choice
+        else:
+            raise RuntimeError(
+                f"unknown dataset.transport={choice!r}; expected one of: jcl, ispf, ftp"
+            )
         return self._active
 
     # ── pass-through methods ────────────────────────────────────────────
@@ -81,24 +88,23 @@ class DatasetDispatcher:
         return self._resolve().get_dataset_info(dataset)
 
     def put_member(self, pds_member: str, content: str) -> None:
-        """Upload ``content`` to a PDS member. FTP only.
+        """Upload ``content`` to a PDS member via the active backend.
 
-        Raises NotImplementedError if the active backend is ISPF — uploads
-        through the ISPF Edit panel are not implemented in Phase 3.
+        FTP backend uses STOR. JCL backend submits an inline IEBGENER job
+        via TSO ``SUBMIT *`` and waits for RC=0. The ``ispf`` transport is
+        read-only and raises NotImplementedError here.
         """
-        backend = self._resolve()
-        if not isinstance(backend, MainframeFTP):
+        self._resolve()
+        if self._active_name == "ispf":
             raise NotImplementedError(
-                "ISPF transport does not implement put_member; "
-                "set config.dataset.transport=ftp or use a host with port 21 open"
+                "dataset.transport=ispf is read-only; switch to 'jcl' or 'ftp' to write"
             )
-        backend.put_member(pds_member, content)
+        self._active.put_member(pds_member, content)  # type: ignore[union-attr]
 
     def delete_member(self, pds_member: str) -> None:
-        backend = self._resolve()
-        if not isinstance(backend, MainframeFTP):
+        self._resolve()
+        if self._active_name == "ispf":
             raise NotImplementedError(
-                "ISPF transport does not implement delete_member; "
-                "set config.dataset.transport=ftp or use a host with port 21 open"
+                "dataset.transport=ispf is read-only; switch to 'jcl' or 'ftp' to delete"
             )
-        backend.delete_member(pds_member)
+        self._active.delete_member(pds_member)  # type: ignore[union-attr]

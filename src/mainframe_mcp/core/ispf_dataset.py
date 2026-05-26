@@ -17,6 +17,14 @@ from typing import Iterable
 
 from ..config import Config
 from .ftp_client import DatasetInfo, DatasetNotFound
+from .jcl_writer import (
+    JclSubmitError,
+    JclWaitTimeout,
+    JclWriter,
+    build_iebgener_jcl,
+    build_iebupdte_delete_jcl,
+    make_jobname,
+)
 from .screen_parser import normalize_screen
 from .session import MainframeSession
 
@@ -393,6 +401,55 @@ class IspfDatasetAdapter:
         if self._mentions_not_found(output):
             raise DatasetNotFound(dataset)
         return self._parse_listds(dataset, output)
+
+    # ── write path: JCL + SUBMIT * ──────────────────────────────────────
+    def put_member(self, pds_member: str, content: str) -> None:
+        """Write ``content`` to a PDS member via inline IEBGENER JCL.
+
+        Implementation: build SYSUT1=DATA/DLM=$$ JCL targeting
+        ``dataset(member)``, submit via TSO ``SUBMIT *``, poll ``STATUS``
+        until on the output queue, fetch the spool, verify RC==0, purge.
+        """
+        ds, member = self._split_pds_member(pds_member)
+        if not member:
+            raise ValueError("put_member requires PDS.NAME(MEMBER)")
+        jobname = make_jobname()
+        jcl = build_iebgener_jcl(jobname, ds, member, content)
+        self._submit_and_verify(jcl, op=f"IEBGENER write {pds_member}")
+
+    def delete_member(self, pds_member: str) -> None:
+        """Remove a PDS member via inline IEBUPDTE ``./ DELETE`` JCL."""
+        ds, member = self._split_pds_member(pds_member)
+        if not member:
+            raise ValueError("delete_member requires PDS.NAME(MEMBER)")
+        jobname = make_jobname()
+        jcl = build_iebupdte_delete_jcl(jobname, ds, member)
+        self._submit_and_verify(jcl, op=f"IEBUPDTE delete {pds_member}")
+
+    def _submit_and_verify(self, jcl: str, *, op: str) -> None:
+        writer = JclWriter(self._session, self._cfg, self._ensure_at_tso_ready)
+        with self._lock:
+            self._session.ensure_connected()
+            jobid = writer.submit_jcl(jcl)
+            try:
+                status = writer.wait_for_completion(jobid, timeout=60.0)
+            except JclWaitTimeout:
+                # Try to fetch what's available; the job may have JCL-erred.
+                output, _ = writer.fetch_output(jobid)
+                writer.purge_output(jobid)
+                raise JclSubmitError(
+                    f"{op}: job {jobid} timed out before reaching output queue.\n{output[:2000]}"
+                )
+            output, rc = writer.fetch_output(jobid)
+            writer.purge_output(jobid)
+        if rc is None:
+            raise JclSubmitError(
+                f"{op}: job {jobid} status={status} but no return code found in spool.\n{output[:2000]}"
+            )
+        if rc != 0:
+            raise JclSubmitError(
+                f"{op}: job {jobid} returned RC={rc}.\n{output[:2000]}"
+            )
 
     # ── TSO command runner ──────────────────────────────────────────────
     def _run_tso_command(self, command: str) -> list[str]:

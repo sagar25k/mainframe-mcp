@@ -50,10 +50,15 @@ logging:
   path: "./logs/mainframe-mcp.log"
 
 dataset:
-  # Transport for dataset read operations.
-  #   ispf - scrape ISPF panels via TN3270 (works on any reachable host)
-  #   ftp  - use z/OS FTP server (faster, requires port 21 reachable)
-  transport: ispf
+  # Transport for dataset operations.
+  #   jcl   - TN3270 reads (LISTC/LISTDS/ISPF 3.4 BROWSE) + JCL+SUBMIT writes
+  #           via IEBGENER (create/replace) and IEBUPDTE (delete).
+  #           Default. Works against any reachable z/OS host.
+  #   ispf  - TN3270 reads only; writes raise NotImplementedError. Use when
+  #           you want a read-only profile that cannot accidentally submit jobs.
+  #   ftp   - z/OS FTP server (port 21) for reads AND writes. Faster than JCL
+  #           but requires the FTP control port to be reachable.
+  transport: jcl
   fallback_to_ispf: true
   ftp_reachability_timeout: 4.0
   max_scrape_pages: 200
