@@ -539,6 +539,11 @@ process. Set `fallback_to_ispf: false` to hard-fail instead.
 
 ### Phase 3 — Write operations with Git + FTP + three-tier autonomy
 
+**Status:** Code complete (commit-tagged `phase-3-code-complete`).
+135 unit tests pass. Live acceptance per `LIVE_VERIFY_RUNBOOK.md` is
+⏸ pending working host credentials. See `PHASE3_READINESS.md` for the
+implementation audit and the 11-case live plan.
+
 **Goal:** Claude can edit code, with full safety scaffolding.
 
 **Deliverables:**
@@ -555,12 +560,20 @@ process. Set `fallback_to_ispf: false` to hard-fail instead.
 
 **Acceptance criteria:**
 
-- Read-mode session: asking Claude to edit anything results in "I don't have write tools available; please restart in write mode."
-- Write-mode session: editing a member in `ADCDB.*` works end-to-end (read → diff → confirm → ftp upload → git commit), member updated on mainframe.
-- Editing a member in `SYS1.*` is refused with `PermissionDenied` regardless of confirmation.
-- Whitespace-only edits skip confirmation (auto-tier).
-- Logic edits return a diff + token; calling `confirm_change(token)` applies it.
-- Workspace git history shows one commit per applied change.
+- ✅ Read-mode session: asking Claude to edit anything results in "I don't have write tools available; please restart in write mode." (gate refusal verified at server start)
+- ⏸ Write-mode session: editing a member in allow-listed scope works end-to-end (read → diff → confirm → ftp/JCL upload → git commit), member updated on mainframe. (Pipeline verified with mocked transport; live verify pending working host credentials.)
+- ✅ Editing a member in `SYS1.*` is refused with `PermissionDenied` regardless of confirmation.
+- ✅ Whitespace-only edits skip confirmation (auto-tier).
+- ✅ Logic edits return a diff + token; calling `confirm_change(token)` applies it.
+- ⏸ Workspace git history shows one commit per applied change. (Verified for AUTO + CONFIRM apply paths against mocked transport; live confirmation pending.)
+
+Phase 3 added a third write transport, `jcl`, that submits inline JCL
+via TSO `SUBMIT *` for hosts where FTP port 21 is firewalled. The
+default is now `dataset.transport: jcl`; `ftp` is available when port
+21 is reachable. The plugin also supports both standard IBM ISPF/PDF
+(ADCD z/OS) and Rocket RFE (TK4-/TK5 MVS 3.8j) panel variants via
+signature-based detection — see `core/ispf_dataset.py`
+`_DSLIST_TITLE_MARKERS` / `_DSLIST_FIELD_LABELS`.
 
 ### Phase 4 — Job submission and monitoring
 
