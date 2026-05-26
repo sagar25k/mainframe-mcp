@@ -79,3 +79,26 @@ class DatasetDispatcher:
 
     def get_dataset_info(self, dataset: str) -> DatasetInfo:
         return self._resolve().get_dataset_info(dataset)
+
+    def put_member(self, pds_member: str, content: str) -> None:
+        """Upload ``content`` to a PDS member. FTP only.
+
+        Raises NotImplementedError if the active backend is ISPF — uploads
+        through the ISPF Edit panel are not implemented in Phase 3.
+        """
+        backend = self._resolve()
+        if not isinstance(backend, MainframeFTP):
+            raise NotImplementedError(
+                "ISPF transport does not implement put_member; "
+                "set config.dataset.transport=ftp or use a host with port 21 open"
+            )
+        backend.put_member(pds_member, content)
+
+    def delete_member(self, pds_member: str) -> None:
+        backend = self._resolve()
+        if not isinstance(backend, MainframeFTP):
+            raise NotImplementedError(
+                "ISPF transport does not implement delete_member; "
+                "set config.dataset.transport=ftp or use a host with port 21 open"
+            )
+        backend.delete_member(pds_member)

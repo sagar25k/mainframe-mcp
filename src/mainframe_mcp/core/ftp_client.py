@@ -199,6 +199,45 @@ class MainframeFTP:
             raise DatasetNotFound(dataset)
         return self._parse_info_lines(dataset.strip().upper(), lines)
 
+    def put_member(self, pds_member: str, content: str) -> None:
+        """STOR ``content`` to a PDS member as ASCII (server translates to EBCDIC)."""
+        ftp = self.ensure_connected()
+        target = self._quote_dsn(pds_member)
+        # Ensure trailing newline so the last record is preserved.
+        body = content if content.endswith("\n") else content + "\n"
+        buf = io.BytesIO(body.encode("utf-8"))
+        with self._lock:
+            try:
+                ftp.sendcmd("SITE FILETYPE=SEQ")
+            except Exception:
+                pass
+            try:
+                ftp.sendcmd("TYPE A")
+            except Exception:
+                pass
+            try:
+                ftp.storlines(f"STOR {target}", buf)
+            except error_perm as e:
+                if self._is_not_found(e):
+                    raise DatasetNotFound(pds_member) from e
+                raise
+
+    def delete_member(self, pds_member: str) -> None:
+        """DELE a PDS member."""
+        ftp = self.ensure_connected()
+        target = self._quote_dsn(pds_member)
+        with self._lock:
+            try:
+                ftp.sendcmd("SITE FILETYPE=SEQ")
+            except Exception:
+                pass
+            try:
+                ftp.delete(target)
+            except error_perm as e:
+                if self._is_not_found(e):
+                    raise DatasetNotFound(pds_member) from e
+                raise
+
     # ── helpers ─────────────────────────────────────────────────────────
     @staticmethod
     def _quote_dsn(name: str) -> str:

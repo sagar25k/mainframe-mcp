@@ -21,8 +21,10 @@ from .core.exceptions import (
 )
 from .core.dataset_transport import DatasetDispatcher
 from .core.ftp_client import MainframeFTP
+from .core.git_helper import GitHelper
 from .core.session import MainframeSession
 from .safety.abend_state import AbendLockoutState
+from .safety.tokens import TokenStore
 from .safety.rate_limiter import TokenBucket
 
 logger = logging.getLogger("mainframe_mcp.runtime")
@@ -39,6 +41,8 @@ class Runtime:
     audit: AuditLog
     rate_limiter: TokenBucket
     abend_state: AbendLockoutState
+    git: GitHelper
+    tokens: TokenStore
 
 
 _runtime: Runtime | None = None
@@ -54,6 +58,8 @@ def get_runtime() -> Runtime:
         audit = AuditLog(cfg.safety.audit_log_path, cfg.userid)
         bucket = TokenBucket(cfg.rate_limits.calls_per_minute, cfg.rate_limits.burst)
         lockout = AbendLockoutState(cfg.safety.abend_lockout_calls)
+        git = GitHelper(cfg)
+        tokens = TokenStore(ttl_seconds=cfg.safety.require_confirmation_token_minutes * 60)
         _runtime = Runtime(
             cfg=cfg,
             session=session,
@@ -62,6 +68,8 @@ def get_runtime() -> Runtime:
             audit=audit,
             rate_limiter=bucket,
             abend_state=lockout,
+            git=git,
+            tokens=tokens,
         )
         atexit.register(_shutdown)
     return _runtime
