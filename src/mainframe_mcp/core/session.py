@@ -83,36 +83,156 @@ class MainframeSession:
             )
 
     def disconnect(self) -> str:
+        """Drive the session to a clean LOGOFF before tearing down the socket.
+
+        Three-step protocol:
+          1. Navigate to TSO READY from whatever state we're in. Handles ISPF
+             panels (PF3 unwind), the =X log-disposition panel (set Process
+             Option = 2), and stuck panels in general. Bounded to 8 PF3s.
+          2. At READY, send LOGOFF and wait for the host's logon banner
+             ("Logon ===>" / "ENTER LOGON OR LOGOFF") to confirm RACF
+             released the userid.
+          3. If READY can't be reached, fall back: type LOGOFF blindly at the
+             current input field, mark the cleanup as "dirty" in the return
+             string, and break the TCP connection anyway. The "dirty" tag
+             ends up in the audit log via the tool_wrapper outcome.
+
+        Returns "disconnected (clean)" or "disconnected (dirty)" or
+        "not connected".
+        """
         with self._lock:
             if not self._client:
                 return "not connected"
-            # Attempt graceful TSO LOGOFF so the host releases the userid promptly.
-            # If we are inside ISPF, exit it first with `=X` so the LOGOFF command
-            # reaches the TSO READY prompt rather than being typed into a panel.
+            status = "clean"
             if self._userid:
                 try:
                     if self._client.isConnected():
-                        screen = self._client.getScreen() or ""
-                        if "ISPF" in screen.upper() and "READY" not in screen.upper():
-                            self._client.sendText("=X")
-                            self._client.sendEnter()
-                            time.sleep(0.6)
-                            try:
-                                self._client.waitForField()
-                            except Exception:
-                                pass
-                        self._client.sendText("LOGOFF")
-                        self._client.sendEnter()
-                        time.sleep(0.6)
+                        status = self._graceful_logoff()
                 except Exception as e:  # pragma: no cover
-                    logger.debug("graceful LOGOFF send raised %s", e)
+                    logger.debug("graceful logoff raised %s", e)
+                    status = "dirty"
             try:
                 self._client.disconnect()
                 self._client.endSession()
             except Exception as e:  # pragma: no cover
-                logger.debug("disconnect raised %s", e)
+                logger.debug("subprocess close raised %s", e)
             self._client = None
-            return "disconnected"
+            return f"disconnected ({status})"
+
+    # ── logoff orchestration ────────────────────────────────────────────
+    LOGOFF_MAX_PF3 = 8
+    LOGOFF_BANNER_RETRIES = 8
+
+    def _graceful_logoff(self) -> str:
+        """Navigate to READY, LOGOFF, verify banner. Returns "clean" or "dirty"."""
+        client = self._client
+        assert client is not None
+
+        # Step 1: navigate to READY.
+        reached_ready = self._navigate_to_ready()
+
+        if reached_ready:
+            client.sendText("LOGOFF")
+            client.sendEnter()
+            # Step 2: wait for logon banner to confirm session released.
+            for _ in range(self.LOGOFF_BANNER_RETRIES):
+                time.sleep(0.4)
+                try:
+                    client.waitForField()
+                except Exception:
+                    pass
+                screen = client.getScreen() or ""
+                if self._at_logon_banner(screen):
+                    return "clean"
+            return "dirty"
+
+        # Step 3: fallback — type LOGOFF at whatever input is current.
+        try:
+            client.sendText("LOGOFF")
+            client.sendEnter()
+            time.sleep(0.6)
+        except Exception:
+            pass
+        return "dirty"
+
+    def _navigate_to_ready(self) -> bool:
+        """PF3 the session toward TSO READY, dismissing the log-disposition
+        panel along the way. Returns True if READY was reached.
+        """
+        client = self._client
+        assert client is not None
+        for _ in range(self.LOGOFF_MAX_PF3):
+            try:
+                client.waitForField()
+            except Exception:
+                pass
+            screen = client.getScreen() or ""
+            rows = screen.splitlines()
+            if any(line.strip() == "READY" for line in rows):
+                return True
+            upper = screen.upper()
+            if "PROCESS OPTION" in upper or "LOG DATA SET" in upper:
+                self._dismiss_log_disposition_panel()
+                time.sleep(0.5)
+                continue
+            client.sendPF(3)
+            time.sleep(0.4)
+        # One last poll in case the final PF3 just landed us at READY.
+        screen = client.getScreen() or ""
+        return any(line.strip() == "READY" for line in screen.splitlines())
+
+    def _dismiss_log_disposition_panel(self) -> None:
+        """Set Process Option = 2 (delete log without printing) and ENTER."""
+        client = self._client
+        assert client is not None
+        screen = client.getScreen() or ""
+        for r, line in enumerate(screen.splitlines(), start=1):
+            idx = line.find("Process Option")
+            if idx < 0:
+                continue
+            col = self._dispose_field_col(line, idx + len("Process Option"))
+            try:
+                client.moveTo(r, col)
+                client.delField()
+                client.sendText("2")
+            except Exception:
+                pass
+            client.sendEnter()
+            return
+        # If the label isn't on screen, a bare ENTER may still advance.
+        client.sendEnter()
+
+    @staticmethod
+    def _dispose_field_col(line: str, after: int) -> int:
+        """1-based input col after a label. Same shape as the ISPF helper:
+        dot-leader, arrow marker, or plain whitespace.
+        """
+        import re
+
+        tail = line[after:]
+        arrow = re.match(r"\s*=+>\s*", tail)
+        if arrow:
+            return after + arrow.end() + 1
+        dot = re.match(r"(?:\s\.)+\s", tail)
+        if dot:
+            return after + dot.end() + 1
+        i = 0
+        while i < len(tail) and tail[i] == " ":
+            i += 1
+        return after + i + 1
+
+    @staticmethod
+    def _at_logon_banner(screen: str) -> bool:
+        """True if the screen shows the post-LOGOFF logon banner."""
+        upper = screen.upper()
+        if "LOGON ===>" in upper:
+            return True
+        if "IKJ56400A" in upper:  # ENTER LOGON OR LOGOFF
+            return True
+        # TK5 banner sometimes returns to the welcome graphic with "TK5".
+        if "MVS 3.8J" in upper and "LOGON" in upper:
+            return True
+        return False
 
     def is_connected(self) -> bool:
         with self._lock:

@@ -29,6 +29,7 @@ def _register(mcp: FastMCP) -> None:
     mcp.tool()(session_tools.disconnect)
     mcp.tool()(session_tools.status)
     mcp.tool()(session_tools.reconnect)
+    mcp.tool()(session_tools.force_cleanup)
 
     # screen reads
     mcp.tool()(screen_tools.get_screen)
