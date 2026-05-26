@@ -296,7 +296,11 @@ class MainframeSession:
             screen = client.getScreen() or ""
             upper = screen.upper()
 
-            if "TSO/E LOGON" in upper:
+            # The "password-ready" state is either a full TSO/E LOGON panel
+            # (z/OS) or a single-line "ENTER CURRENT PASSWORD FOR <userid>"
+            # prompt (MVS 3.8j / TK5 and older systems). Either accepts a
+            # password as the next input.
+            if self._at_password_prompt(upper):
                 return
 
             if "ENTER LOGON OR LOGOFF" in upper or "IKJ56400A" in upper:
@@ -318,8 +322,8 @@ class MainframeSession:
         except Exception:
             pass
         screen = client.getScreen() or ""
-        if "TSO/E LOGON" not in screen.upper():
-            raise LoginError("did not reach TSO/E LOGON panel")
+        if not self._at_password_prompt(screen.upper()):
+            raise LoginError("did not reach a password prompt (TSO/E LOGON panel or direct)")
 
     def _submit_password(self, password: str) -> None:
         """Type password into the TSO/E LOGON panel.
