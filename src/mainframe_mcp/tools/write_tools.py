@@ -20,6 +20,7 @@ from typing import Any
 
 from ..core.exceptions import PermissionDenied
 from ..core.ftp_client import DatasetNotFound
+from ..core.jcl_writer import ContentNotEncodable, JclSubmitError
 from ..runtime import get_runtime, tool_wrapper
 from ..safety.classifier import Tier, classify_change
 from ..safety.permissions import check_write_allowed, is_suggest_only
@@ -108,23 +109,7 @@ def delete_member(pds_member: str, confirm_token: str) -> str:
 
     pending = rt.tokens.consume(confirm_token)
     if pending and pending.payload.get("op") == "delete" and pending.target == pds_member:
-        try:
-            rt.datasets.delete_member(pds_member)
-        except DatasetNotFound:
-            return f"ERROR: member not found: {pds_member}"
-        except NotImplementedError as e:
-            return f"ERROR: {e}"
-        # Drop the workspace mirror.
-        ds, mem = _split_pds_member(pds_member)
-        ws_path = rt.git.workspace
-        target = ws_path / ds.upper().replace(" ", "_") / (mem.upper() if mem else "")
-        try:
-            if target.is_file():
-                target.unlink()
-                rt.git.commit_change(ds, mem, f"delete {pds_member}: {pending.description}")
-        except Exception:
-            pass
-        return f"OK: deleted {pds_member}"
+        return _apply_delete(pds_member, pending.description)
 
     # Issue a new token.
     issued = rt.tokens.issue(
@@ -160,21 +145,7 @@ def confirm_change(token: str) -> str:
     payload = pending.payload
     op = payload.get("op")
     if op == "delete":
-        # Re-issue the delete via the same path so user does not have to
-        # provide the token twice.
-        rt.tokens.issue(
-            target=pending.target,
-            change_type="delete",
-            description=pending.description,
-            diff="",
-            payload={"op": "delete"},
-        )
-        # Now resolve immediately:
-        try:
-            rt.datasets.delete_member(pending.target)
-        except Exception as e:
-            return f"ERROR: {e}"
-        return f"OK: deleted {pending.target}"
+        return _apply_delete(pending.target, pending.description)
 
     if op not in {"edit", "create"}:
         return f"ERROR: unsupported op {op!r}"
@@ -186,6 +157,12 @@ def confirm_change(token: str) -> str:
     except DatasetNotFound:
         return f"ERROR: dataset not found on host: {target}"
     except NotImplementedError as e:
+        return f"ERROR: {e}"
+    except ContentNotEncodable as e:
+        return f"ERROR: content not encodable for JCL transport: {e}"
+    except JclSubmitError as e:
+        if e.abend_code:
+            rt.abend_state.trip(e.abend_code)
         return f"ERROR: {e}"
 
     ds, mem = _split_pds_member(target)
@@ -344,6 +321,15 @@ def _apply_change(*, target: str, description: str, new_content: str, tier_label
         return f"ERROR: dataset not found on host: {target}"
     except NotImplementedError as e:
         return f"ERROR: {e}"
+    except ContentNotEncodable as e:
+        return f"ERROR: content not encodable for JCL transport: {e}"
+    except JclSubmitError as e:
+        if e.abend_code:
+            # Abend on the write path trips the lockout exactly like a read-time
+            # detection — protects the next N tool calls from acting on a host
+            # in a bad state.
+            rt.abend_state.trip(e.abend_code)
+        return f"ERROR: {e}"
 
     ds, mem = _split_pds_member(target)
     rt.git.write_file(ds, mem, new_content)
@@ -353,6 +339,34 @@ def _apply_change(*, target: str, description: str, new_content: str, tier_label
         f"git commit: {sha[:12]}\n"
         f"description: {description}"
     )
+
+
+def _apply_delete(target: str, description: str) -> str:
+    """Shared apply path for member deletes (direct-token and confirm_change)."""
+    rt = get_runtime()
+    try:
+        rt.datasets.delete_member(target)
+    except DatasetNotFound:
+        return f"ERROR: member not found: {target}"
+    except NotImplementedError as e:
+        return f"ERROR: {e}"
+    except JclSubmitError as e:
+        if e.abend_code:
+            rt.abend_state.trip(e.abend_code)
+        return f"ERROR: {e}"
+
+    # Maintain the workspace mirror so git reflects host state.
+    from ..core.git_helper import safe_member_path
+
+    ds, mem = _split_pds_member(target)
+    path = safe_member_path(rt.git.workspace, ds, mem)
+    try:
+        if path.is_file():
+            path.unlink()
+            rt.git.commit_change(ds, mem, f"delete {target}: {description}")
+    except Exception:  # pragma: no cover
+        pass
+    return f"OK: deleted {target}"
 
 
 def _write_suggest_proposal(target: str, description: str, diff: str) -> str:

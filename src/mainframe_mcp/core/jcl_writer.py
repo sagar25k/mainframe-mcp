@@ -10,8 +10,9 @@ When FTP is unreachable, dataset writes go through this path:
   3. ``wait_for_completion`` polls ``STATUS jobid`` every 2 s until status
      becomes ``ON OUTPUT QUEUE`` (or ``NOT FOUND`` — already purged).
   4. ``fetch_output`` runs ``OUTPUT jobid`` and scrapes the spool back to
-     terminal, returning ``(text, rc)`` where rc is parsed from utility
-     return-code messages.
+     terminal, returning a ``JobResult`` with ``text``, ``rc`` and ``abend``
+     fields. An S- or U-abend supersedes any ``RC=0`` line elsewhere in the
+     spool.
   5. ``purge_output`` runs ``OUTPUT jobid DELETE`` to release the spool.
 """
 from __future__ import annotations
@@ -19,6 +20,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from dataclasses import dataclass
 from typing import Callable, Iterable
 
 from ..config import Config
@@ -47,6 +49,19 @@ _RC_PATTERNS = (
     re.compile(r"MAXCC\s+(\d{1,4})"),
 )
 
+# Abend codes: S<3 hex> = system abend (S013, S0C7, S322 …);
+# U<4 digits> = user/LE abend (U4038, U0100 …).
+# Word boundaries on both sides; spool sometimes wraps abend in parens.
+_ABEND_PATTERNS = (
+    re.compile(r"(?<![A-Z0-9])(S[0-9A-F]{3})(?![A-Z0-9])"),
+    re.compile(r"(?<![A-Z0-9])(U\d{4})(?![A-Z0-9])"),
+)
+
+# Synthetic RC reported when an abend is detected but no numeric RC is found.
+# 4095 is larger than any legitimate utility RC; callers must check the abend
+# field before trusting rc alone.
+ABEND_SYNTHETIC_RC = 4095
+
 _STATUS_MARKERS = (
     (re.compile(r"ON\s+OUTPUT\s+QUEUE", re.IGNORECASE), "ON OUTPUT QUEUE"),
     (re.compile(r"EXECUTING", re.IGNORECASE), "EXECUTING"),
@@ -62,11 +77,44 @@ _STATUS_MARKERS = (
 
 
 class JclSubmitError(Exception):
-    """Job submission failed, JCL was rejected, or utility step returned a non-zero RC."""
+    """Job submission failed, JCL was rejected, or utility step returned a non-zero RC.
+
+    ``abend_code`` is the system / user abend if any (e.g. ``S0C7``, ``U4038``),
+    or None if the failure was a normal non-zero RC. Callers use this to
+    decide whether to trip the abend-lockout state.
+    """
+
+    def __init__(self, message: str, *, abend_code: str | None = None, rc: int | None = None) -> None:
+        super().__init__(message)
+        self.abend_code = abend_code
+        self.rc = rc
 
 
 class JclWaitTimeout(Exception):
     """Job did not reach the output queue within the configured timeout."""
+
+
+class ContentNotEncodable(Exception):
+    """All candidate inline-JCL delimiters appear as substrings of the content."""
+
+
+# ── job result ─────────────────────────────────────────────────────────────
+
+
+@dataclass(slots=True)
+class JobResult:
+    text: str
+    rc: int | None
+    abend: str | None
+
+    @property
+    def failed(self) -> bool:
+        """True if the job did anything worse than RC=0 with no abend."""
+        if self.abend is not None:
+            return True
+        if self.rc is None:
+            return True
+        return self.rc != 0
 
 
 # ── JCL builders ───────────────────────────────────────────────────────────
@@ -74,6 +122,28 @@ class JclWaitTimeout(Exception):
 
 _JOBNAME_COUNTER = 0
 _JOBNAME_LOCK = __import__("threading").Lock()
+
+
+DLM_CANDIDATES = ("$$", "##", "@@", "++")
+
+
+def select_dlm(content: str) -> str:
+    """Pick the first ``DLM=`` token that doesn't appear in ``content``.
+
+    JCL inline ``DD DATA,DLM=xx`` terminates the data stream at the first
+    line equal to ``xx``. If the content itself contains the chosen
+    delimiter as a substring, the JCL truncates silently — corrupting the
+    written member. We probe ``$$``, ``##``, ``@@``, ``++`` in order and
+    raise ``ContentNotEncodable`` if all four collide.
+    """
+    for delim in DLM_CANDIDATES:
+        if delim not in content:
+            return delim
+    raise ContentNotEncodable(
+        "content contains all candidate inline-JCL delimiters "
+        f"({list(DLM_CANDIDATES)!r}); rewrite content to omit one or "
+        "switch to FTP transport"
+    )
 
 
 def make_jobname() -> str:
@@ -99,12 +169,14 @@ def build_iebgener_jcl(
 ) -> str:
     """Build IEBGENER JCL that overwrites ``dataset(member)`` with ``content``.
 
-    Uses ``DD DATA,DLM=$$`` so the inline SYSUT1 can contain ``/*`` without
-    being truncated. Lines beginning with ``./ ADD`` etc. are safe here —
-    IEBGENER copies bytes literally (this is why we prefer it over IEBUPDTE
-    for create/replace).
+    Uses ``DD DATA,DLM=xx`` with ``xx`` chosen at build time by
+    :func:`select_dlm` so the inline SYSUT1 cannot terminate prematurely on
+    content that happens to contain the delimiter. Lines beginning with
+    ``./ ADD`` etc. are safe — IEBGENER copies bytes literally (this is why
+    we prefer it over IEBUPDTE for create/replace).
     """
     target = f"{dataset}({member})" if member else dataset
+    delim = select_dlm(content)
     body = content.rstrip("\n").splitlines()
     if not body:
         body = [""]
@@ -113,10 +185,10 @@ def build_iebgener_jcl(
         "//STEP1    EXEC PGM=IEBGENER",
         "//SYSPRINT DD  SYSOUT=*",
         "//SYSIN    DD  DUMMY",
-        "//SYSUT1   DD  DATA,DLM=$$",
+        f"//SYSUT1   DD  DATA,DLM={delim}",
     ]
     lines.extend(body)
-    lines.append("$$")
+    lines.append(delim)
     lines.append(f"//SYSUT2   DD  DSN={target},DISP=SHR")
     lines.append("//")
     return "\n".join(lines) + "\n"
@@ -251,7 +323,7 @@ class JclWriter:
         )
 
     # ── output ─────────────────────────────────────────────────────────
-    def fetch_output(self, jobid: str) -> tuple[str, int | None]:
+    def fetch_output(self, jobid: str) -> JobResult:
         """Run ``OUTPUT jobid`` and scrape its terminal-bound spool dump."""
         self._ensure_at_ready()
         client = self._session._client
@@ -283,7 +355,8 @@ class JclWriter:
             client.sendEnter()
             time.sleep(0.25)
 
-        return "\n".join(rows), self._parse_rc(rows)
+        rc, abend = self._parse_outcome(rows)
+        return JobResult(text="\n".join(rows), rc=rc, abend=abend)
 
     def purge_output(self, jobid: str) -> None:
         try:
@@ -310,7 +383,12 @@ class JclWriter:
     # ── helpers ────────────────────────────────────────────────────────
     @staticmethod
     def _parse_rc(rows: Iterable[str]) -> int | None:
-        """Return the largest RC found in the spool, or None if absent."""
+        """Return the largest numeric RC found in the spool, or None.
+
+        Note: this method intentionally ignores abends. Callers that need to
+        distinguish an abend from a normal RC should use ``_parse_outcome``.
+        """
+        rows = list(rows)
         codes: list[int] = []
         for line in rows:
             upper = line.upper()
@@ -321,3 +399,30 @@ class JclWriter:
                     except (ValueError, IndexError):
                         pass
         return max(codes) if codes else None
+
+    @staticmethod
+    def _parse_abend(rows: Iterable[str]) -> str | None:
+        """Return the first system / user abend code in the spool, or None."""
+        for line in rows:
+            upper = line.upper()
+            for pat in _ABEND_PATTERNS:
+                m = pat.search(upper)
+                if m:
+                    return m.group(1)
+        return None
+
+    @classmethod
+    def _parse_outcome(cls, rows: Iterable[str]) -> tuple[int | None, str | None]:
+        """Return ``(rc, abend)``.
+
+        If an abend is present the returned ``rc`` is synthesised to
+        :data:`ABEND_SYNTHETIC_RC` so callers that only inspect ``rc`` still
+        see a failure code. Callers that care about the specific abend
+        should inspect ``abend`` directly.
+        """
+        rows = list(rows)
+        abend = cls._parse_abend(rows)
+        rc = cls._parse_rc(rows)
+        if abend is not None and (rc is None or rc < ABEND_SYNTHETIC_RC):
+            rc = ABEND_SYNTHETIC_RC
+        return rc, abend

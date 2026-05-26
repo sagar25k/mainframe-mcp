@@ -435,20 +435,34 @@ class IspfDatasetAdapter:
                 status = writer.wait_for_completion(jobid, timeout=60.0)
             except JclWaitTimeout:
                 # Try to fetch what's available; the job may have JCL-erred.
-                output, _ = writer.fetch_output(jobid)
+                result = writer.fetch_output(jobid)
                 writer.purge_output(jobid)
                 raise JclSubmitError(
-                    f"{op}: job {jobid} timed out before reaching output queue.\n{output[:2000]}"
+                    f"{op}: job {jobid} timed out before reaching output queue.\n"
+                    f"{result.text[:2000]}",
+                    abend_code=result.abend,
+                    rc=result.rc,
                 )
-            output, rc = writer.fetch_output(jobid)
+            result = writer.fetch_output(jobid)
             writer.purge_output(jobid)
-        if rc is None:
+        if result.abend is not None:
+            # Abend supersedes any RC=0 elsewhere in the spool.
             raise JclSubmitError(
-                f"{op}: job {jobid} status={status} but no return code found in spool.\n{output[:2000]}"
+                f"{op}: job {jobid} ABENDED {result.abend} "
+                f"(status={status}, rc={result.rc}).\n{result.text[:2000]}",
+                abend_code=result.abend,
+                rc=result.rc,
             )
-        if rc != 0:
+        if result.rc is None:
             raise JclSubmitError(
-                f"{op}: job {jobid} returned RC={rc}.\n{output[:2000]}"
+                f"{op}: job {jobid} status={status} but no return code found in spool.\n"
+                f"{result.text[:2000]}",
+                rc=None,
+            )
+        if result.rc != 0:
+            raise JclSubmitError(
+                f"{op}: job {jobid} returned RC={result.rc}.\n{result.text[:2000]}",
+                rc=result.rc,
             )
 
     # ── TSO command runner ──────────────────────────────────────────────

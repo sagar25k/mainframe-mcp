@@ -1,0 +1,201 @@
+# Phase 3 readiness report
+
+Status: code complete + 4 follow-up fixes applied. Awaiting credentials
+for the live 10-case acceptance run.
+
+This document audits the Phase 3 implementation against the README spec
+and lists what the now-expanded 10-case acceptance test plan covers.
+
+---
+
+## 1. README acceptance criteria — implementation status
+
+| README criterion | Status | Notes |
+|---|---|---|
+| Read-mode session: editing rejects with "no write tools available" | ✅ | Enforced at server *startup*: `write_server.main()` refuses to start unless `MAINFRAME_MODE=WRITE` AND `--allow-writes` are both present. Two-strike gate. |
+| Write-mode: editing in `ADCDB.*` works end-to-end (read → diff → confirm → upload → git commit) | ✅ code, ⏸ live | Pipeline implemented in `write_tools._do_change`. Live verify pending host creds. |
+| Editing `SYS1.*` is refused with `PermissionDenied` regardless of confirmation | ✅ | `permissions.check_write_allowed` runs *before* any token issue. Unit-tested. |
+| Whitespace-only edits skip confirmation (auto-tier) | ✅ | `classifier._is_whitespace_only` compares token sequences (handles internal-whitespace variations, not just leading/trailing). Smoke-verified with mocked transport. |
+| Logic edits return diff + token; `confirm_change(token)` applies | ✅ | Token store with 5-min TTL, single-use. Smoke-verified with mocked transport. |
+| Workspace git history shows one commit per applied change | ✅ | `commit_change` stages + commits with message `Claude: <description> [DS(MEM)]`. Snapshot commits are separate (`mainframe-mcp: snapshot ...`). |
+
+## 2. Tool-surface conformance — README §9
+
+All Phase-3 tools present with the exact signatures from the spec:
+
+```python
+edit_member(pds_member, new_content, description) -> str
+create_member(pds_member, content, description) -> str
+delete_member(pds_member, confirm_token) -> str
+confirm_change(token) -> str
+reject_change(token) -> str
+list_pending_changes() -> str
+propose_change(target, description, proposed_diff) -> str
+```
+
+All return strings prefixed `OK:` / `REFUSED:` / `ERROR:` / `CONFIRM:` /
+`SUGGESTED:` per `Return value conventions`.
+
+## 3. Safety-model conformance — README §5
+
+| Hard rule | Implementation point | Confidence |
+|---|---|---|
+| Read-only by default | `write_server._gate_check` requires `MAINFRAME_MODE=WRITE` + `--allow-writes` | high |
+| Dataset scope enforced | `check_write_allowed` is the first line of `_do_change` | high |
+| Sensitive patterns read-only forever | `scope.forbidden_patterns` + `scope.read_only_patterns` separate checks | high |
+| Snapshot before write | `git.snapshot_before_write` called before classify/upload | high |
+| Abend stops automation | Two-layer: (a) `tool_wrapper` consumes `abend_state` before any tool runs; (b) JCL abends on the write path now trip `abend_state` via `JclSubmitError.abend_code`. Unit-tested. | high |
+| Audit log every tool call | `tool_wrapper` decorator records every invocation | high |
+| Rate limits | `TokenBucket` shared across all tools | high |
+| No credential exposure | `audit._redact` masks keys named `password`/`pwd`/`token` etc | medium — see §5 risks |
+
+## 4. 10-case acceptance test plan (final)
+
+Cases 1–6 from the original plan plus 4 mandatory additions (7–10) per
+the post-readiness-review approval.
+
+| # | Case | Verifies |
+|---|------|----------|
+| 1 | `create_member("ADCDA.MCPTEST.SOURCE(NEWMEM1)", content, "create test")` | Create path; IEBGENER inline JCL; new member visible via `list_members`. |
+| 2 | Replace existing member with shorter content | No leftover lines from prior content; IEBGENER PARM defaults to DISP=SHR write. |
+| 3 | Replace existing member with longer content | All lines written; SYSUT1 streamed in full. |
+| 4 | Delete a member; verify gone via `list_members` | IEBUPDTE `./ DELETE` control card. |
+| 5 | Write to `SYS1.PARMLIB` must REFUSE without submitting | `check_write_allowed` short-circuits before any JCL build. |
+| 6 | Write in READ mode must REFUSE without submitting | `write_server._gate_check` rejects server start; tools never load. |
+| **7** | **Whitespace-only AUTO**: edit a member adding only trailing whitespace; expect immediate `OK: auto-apply` (no token). | README criterion `Whitespace-only edits skip confirmation (auto-tier)`. |
+| **8** | **Token reject**: request a confirm-tier edit, call `reject_change(token)`, verify mainframe member unchanged. | Reject path discards pending payload; no host write. |
+| **9** | **Token expiry**: issue a confirm-tier edit, force expiry (TTL=0 or wait), call `confirm_change(expired)`, expect REFUSED. | TTL guard in `TokenStore.consume`. Already unit-tested with 0.05 s TTL. |
+| **10** | **Non-zero JCL RC**: write to a target with intentionally bad DCB (e.g. LRECL=80 PDS with 200-char content lines); IEBGENER returns RC≠0. Verify the tool surfaces the RC + spool tail in the error message AND `git workspace` is NOT marked synced past the snapshot commit. | Failure path in `_apply_change`; user's design point 8. |
+
+Cases 7–10 are mandatory for declaring Phase 3 complete per post-review
+direction.
+
+## 5. Fixed-bug verification
+
+### Bug #2 — RC parser misses S-abend / U-abend codes (FIXED)
+
+`jcl_writer._parse_outcome` returns `(rc, abend)`. Abend regex matches
+`S[0-9A-F]{3}` (S-abend) and `U\d{4}` (U-abend) with word boundaries.
+When an abend is present the returned `rc` is set to
+`ABEND_SYNTHETIC_RC = 4095` so any caller that only inspects `rc` still
+sees a failure. `JobResult.failed` returns True if either field
+signals failure.
+
+Tests in `tests/test_jcl_writer.py`:
+
+- `test_parse_abend_s0c7` — IEF142I COMP CODE S0C7
+- `test_parse_abend_s013` — IEF453I JOB FAILED ABEND S013
+- `test_parse_abend_u4038` — IEF142I USER ABEND U4038
+- `test_parse_outcome_abend_supersedes_rc_zero` — both RC=0 AND S0C7 present; abend wins, rc set to 4095
+- `test_parse_outcome_no_abend_returns_numeric_rc` — RC=8 alone returns rc=8, abend=None
+- `test_parse_outcome_clean_success` — RC=0 alone returns rc=0, abend=None
+- `test_abend_pattern_rejects_random_words` — word boundaries prevent matching `S0C7` inside `XS0C7X`
+
+### Bug #4 — Abend lockout not consulted before JCL submit (FIXED)
+
+Two-layer defense:
+
+1. **Pre-submit**: every write tool uses `@tool_wrapper`, which calls
+   `rt.abend_state.consume()` before the tool body runs. If the lockout
+   counter is non-zero the tool is refused with
+   `REFUSED: abend lockout active (CODE); N call(s) remaining`. This
+   was always in place via the decorator but is now explicitly
+   verified by tests.
+
+2. **Post-failure**: `JclSubmitError` now carries an `abend_code`
+   attribute. `_apply_change` and `_apply_delete` catch the exception
+   and call `rt.abend_state.trip(abend_code)` when the failure was an
+   abend rather than a plain non-zero RC. Future write attempts within
+   the lockout window are then refused via path #1.
+
+Tests in `tests/test_write_tools_safety.py`:
+
+- `test_write_path_trips_abend_lockout_on_jcl_abend` — confirm_change
+  resolving to a JclSubmitError(abend_code="S0C7") increments
+  `abend_state.remaining`.
+- `test_write_path_no_lockout_trip_on_plain_rc_failure` — RC=8
+  failures DO NOT trip the lockout (operator error, not host instability).
+- `test_write_refused_when_lockout_active` — with lockout pre-tripped,
+  the next `edit_member` returns `REFUSED: abend lockout active ...`.
+
+### Bug #1 — `DLM=$$` collision with content containing `$$` (FIXED)
+
+`jcl_writer.select_dlm(content)` probes `$$`, `##`, `@@`, `++` in
+order and returns the first delimiter that doesn't appear as a
+substring of content. If all four collide the function raises
+`ContentNotEncodable` with a message that names the candidates and
+suggests switching to FTP. `build_iebgener_jcl` now uses the selected
+delimiter at both the open (`DLM=xx`) and close (bare `xx` line)
+positions.
+
+Tests in `tests/test_jcl_writer.py`:
+
+- `test_select_dlm_default_is_double_dollar` — common case stays at `$$`
+- `test_select_dlm_falls_through_to_double_hash`
+- `test_select_dlm_falls_through_to_double_at`
+- `test_select_dlm_falls_through_to_double_plus`
+- `test_select_dlm_raises_when_all_collide` — `ContentNotEncodable`
+- `test_iebgener_jcl_uses_selected_dlm` — when content has `$$` and `##`,
+  JCL uses `DLM=@@` and closes with bare `@@`
+
+### Bug #3 — Dead re-issue branch in `confirm_change` for delete (FIXED)
+
+`confirm_change(token)` previously issued a new delete token, never
+consumed it, and then deleted directly — the re-issue was dead code
+plus a state leak. The branch is now a single call to
+`_apply_delete(target, description)` which is also used by the direct
+two-call path of `delete_member`. No duplicate token issuance.
+
+Tests in `tests/test_write_tools_safety.py`:
+
+- `test_delete_member_two_call_flow_no_dead_reissue` — direct path
+  consumes the token once; no zombie token remains in `list_pending`.
+- `test_confirm_change_routes_delete_op_to_apply_delete` — delete via
+  `confirm_change` deletes exactly once; a second `confirm_change` with
+  the same token is REFUSED.
+
+## 6. Risks / known limitations
+
+| Risk | Severity | Mitigation |
+|---|---|---|
+| Content lines longer than SYSUT2 LRECL → silent truncation | medium | Phase 3 documents this. Workaround: pick local file widths to match PDS LRECL (commonly 80). Hardening (`get_dataset_info` pre-check + refusal) is on the Phase 4 backlog. |
+| EBCDIC encoding mismatch for non-ASCII content | low–medium | Document and live-test cp037 round-trip for `# $ @` once creds available. |
+| Audit log doesn't capture content body | low (by design) | Workspace git is the replay record. |
+| Suggest-only proposal end-to-end test deferred | low | Mechanism is implemented and unit-tested; full live flow rolls into Phase 4. |
+| Concurrent-jobname stress test deferred | low | `make_jobname` uses `perf_counter_ns + counter` and is unit-tested for uniqueness. Stress test moves to Phase 5. |
+
+## 7. Code areas considered stable
+
+These are unit-test covered and live-test should not exercise novel
+branches in them:
+
+- `safety/classifier.py` — pure diff logic
+- `safety/tokens.py` — TTL-only, time-based
+- `safety/permissions.py` — pure pattern matching
+- `core/git_helper.py` — local subprocess only
+- `core/jcl_writer.py` — pure builders + RC/abend parser; the only
+  host-touching methods (`submit_jcl` / `status` / `fetch_output` /
+  `purge_output`) get live coverage from the 10 acceptance cases.
+
+## 8. Pre-flight checklist before live verify
+
+When credentials arrive, run in order:
+
+1. `pytest -q` — confirm 113/113 still pass.
+2. Set `MAINFRAME_USERID`, store working password in keyring.
+3. Allocate a writable test PDS once: a small REXX or wc3270 GUI step
+   that creates `<USER>.MCPTEST.SOURCE` with RECFM=FB LRECL=80
+   SPACE=(TRK,(5,5,10)) DSORG=PO.
+4. Update `config.yaml` `scope.allowed_datasets` to include the user's
+   prefix.
+5. Run cases 1–10 from §4 as a single pytest-style harness (live run
+   script lives at `scripts/phase3_live.py` — to be authored when
+   credentials are confirmed). After completion, inspect:
+   - `logs/audit.sqlite` for one row per tool call, password redacted
+   - `workspace/.git log --oneline` for one Claude commit per applied
+     change, snapshots separate
+   - mainframe-side `list_members` to confirm cases 1, 2, 3, 4 worked
+6. Move ⏸ markers in §1 to ✅ in this file and commit.
+
+Awaiting working credentials. No further login attempts will be made
+without explicit go-ahead.

@@ -2,11 +2,17 @@ from __future__ import annotations
 
 import re
 
+import pytest
+
 from mainframe_mcp.core.jcl_writer import (
+    ABEND_SYNTHETIC_RC,
+    ContentNotEncodable,
+    DLM_CANDIDATES,
     JclWriter,
     build_iebgener_jcl,
     build_iebupdte_delete_jcl,
     make_jobname,
+    select_dlm,
 )
 
 
@@ -102,3 +108,118 @@ def test_parse_rc_handles_return_code_variant():
 def test_parse_rc_none_when_absent():
     rows = [" some unrelated text", " more text"]
     assert JclWriter._parse_rc(rows) is None
+
+
+# ── Bug #2: S-abend / U-abend ──────────────────────────────────────────────
+
+
+def test_parse_abend_s0c7():
+    rows = [
+        " IEF142I W00ABCDE STEP1 - STEP WAS EXECUTED - COMP CODE S0C7",
+    ]
+    assert JclWriter._parse_abend(rows) == "S0C7"
+
+
+def test_parse_abend_s013():
+    rows = [" IEF453I JOB FAILED ABEND S013"]
+    assert JclWriter._parse_abend(rows) == "S013"
+
+
+def test_parse_abend_u4038():
+    rows = [" IEF142I STEP1 - USER ABEND U4038"]
+    assert JclWriter._parse_abend(rows) == "U4038"
+
+
+def test_parse_outcome_abend_supersedes_rc_zero():
+    """If both RC=0 and an abend appear, the parser must return the abend
+    AND a synthetic high RC so callers cannot mis-read it as success.
+    """
+    rows = [
+        " //STEP1   EXEC PGM=IEBGENER  RC=0000",
+        " IEF142I STEP1 ABEND S0C7",
+    ]
+    rc, abend = JclWriter._parse_outcome(rows)
+    assert abend == "S0C7"
+    assert rc == ABEND_SYNTHETIC_RC
+    assert rc != 0
+
+
+def test_parse_outcome_no_abend_returns_numeric_rc():
+    rows = [" COND CODE 0008"]
+    rc, abend = JclWriter._parse_outcome(rows)
+    assert rc == 8
+    assert abend is None
+
+
+def test_parse_outcome_clean_success():
+    rows = [" COND CODE 0000"]
+    rc, abend = JclWriter._parse_outcome(rows)
+    assert rc == 0
+    assert abend is None
+
+
+def test_abend_pattern_rejects_random_words():
+    """Word-boundary anchors keep us from matching 'S0C7' inside 'XS0C7X' etc."""
+    rows = [" RANDOM NOISES0C7XYZ"]
+    assert JclWriter._parse_abend(rows) is None
+
+
+# ── Bug #1: DLM selection ──────────────────────────────────────────────────
+
+
+def test_select_dlm_default_is_double_dollar():
+    assert select_dlm("//STEP1 EXEC PGM=IEFBR14\n") == "$$"
+    assert DLM_CANDIDATES[0] == "$$"
+
+
+def test_select_dlm_falls_through_to_double_hash():
+    content = "echo $$\nrm temp.$$\n"  # contains $$
+    assert select_dlm(content) == "##"
+
+
+def test_select_dlm_falls_through_to_double_at():
+    content = "$$ everywhere ##\n"
+    assert select_dlm(content) == "@@"
+
+
+def test_select_dlm_falls_through_to_double_plus():
+    content = "$$ ## @@\n"
+    assert select_dlm(content) == "++"
+
+
+def test_select_dlm_raises_when_all_collide():
+    content = "$$ ## @@ ++ all here\n"
+    with pytest.raises(ContentNotEncodable, match="all candidate"):
+        select_dlm(content)
+
+
+def test_iebgener_jcl_uses_selected_dlm():
+    """JCL body must use the same delimiter at both open and close."""
+    content = "first $$\nsecond ##\nlast line\n"
+    jcl = build_iebgener_jcl("W00ABCDE", "ADCDB.X", "M", content)
+    # Content contains $$ and ## → should pick @@
+    assert "DLM=@@" in jcl
+    # Close-marker line is a bare @@.
+    assert "\n@@\n" in jcl
+    # No DLM=$$ or DLM=## should be present.
+    assert "DLM=$$" not in jcl
+    assert "DLM=##" not in jcl
+
+
+# ── Bug #4: JclSubmitError carries abend_code ─────────────────────────────
+
+
+def test_jcl_submit_error_carries_abend_code():
+    from mainframe_mcp.core.jcl_writer import JclSubmitError
+
+    err = JclSubmitError("oops", abend_code="S0C7", rc=4095)
+    assert err.abend_code == "S0C7"
+    assert err.rc == 4095
+
+
+def test_jcl_submit_error_no_abend_by_default():
+    from mainframe_mcp.core.jcl_writer import JclSubmitError
+
+    err = JclSubmitError("plain rc fail", rc=8)
+    assert err.abend_code is None
+    assert err.rc == 8
