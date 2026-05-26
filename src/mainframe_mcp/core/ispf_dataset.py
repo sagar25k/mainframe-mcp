@@ -36,6 +36,30 @@ _DATASET_NAME_RE = re.compile(
 _MEMBER_NAME_RE = re.compile(r"^[A-Z@#$][A-Z0-9@#$]{0,7}$")
 _PDS_MEMBER_RE = re.compile(r"^([A-Z0-9@#$.]+)\(([A-Z0-9@#$]+)\)$", re.IGNORECASE)
 
+# ── ISPF flavor strings ────────────────────────────────────────────────────
+#
+# The Phase 2 read path drives ISPF 3.4. Two ISPF/PDF distributions ship with
+# different panel chrome:
+#
+#   * IBM ISPF/PDF (the version on ADCD z/OS 1.10 and later) titles the entry
+#     panel "Data Set List Utility" and labels the prefix field
+#     "Dsname Level . . ." with a dot-leader marker.
+#   * TK5's MVS 3.8j ships Rocket Software's RFE (a 3rd-party Edit/Browse
+#     replacement for IBM PDF) which titles the same panel "RFE DSLIST" and
+#     labels the prefix field "Data set name prefix ==>" with an arrow marker.
+#
+# Phase 2 originally hardcoded the IBM labels. The lists below let the same
+# code path drive either flavor without a config flag — detected by signature.
+#
+_DSLIST_TITLE_MARKERS: tuple[str, ...] = (
+    "Data Set List Utility",   # IBM ISPF/PDF (ADCD / z/OS)
+    "RFE DSLIST",              # Rocket RFE  (TK4-/TK5 MVS 3.8j)
+)
+_DSLIST_FIELD_LABELS: tuple[str, ...] = (
+    "Dsname Level",            # IBM PDF (dot leader follows)
+    "Data set name prefix",    # RFE      (arrow marker follows)
+)
+
 _NOT_FOUND_MARKERS = (
     "DATA SET NOT FOUND",
     "MEMBER NOT FOUND",
@@ -100,12 +124,10 @@ class IspfDatasetAdapter:
             assert client is not None
             self._ensure_at_ispf_primary()
 
-            # Step 1-2: 3.4 entry panel.
+            # Step 1-2: 3.4 entry panel. Accept either IBM PDF or RFE titling.
             self._session.send_text("=3.4")
             self._session.send_aid("ENTER")
-            if not self._session.wait_for_text("Data Set List Utility", timeout=8):
-                self._return_to_ispf_primary()
-                raise RuntimeError("=3.4 did not reach DSLIST entry panel")
+            self._wait_for_dslist_entry_panel(timeout=8)
             self._fill_3_4_dsname_level(ds)
             self._session.send_aid("ENTER")
             time.sleep(0.6)
@@ -205,33 +227,79 @@ class IspfDatasetAdapter:
             return
         raise RuntimeError(f"field {label!r} not found on current panel")
 
+    def _wait_for_dslist_entry_panel(self, *, timeout: float = 8.0) -> str:
+        """Block until the DSLIST entry panel appears under any supported title.
+
+        Returns the matched title for diagnostics. Raises RuntimeError with the
+        actual top-of-screen text if no known flavor materializes — that error
+        message is the breadcrumb a future contributor will need when porting
+        to yet another ISPF distribution.
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                self._session._client.waitForField()  # type: ignore[union-attr]
+            except Exception:
+                pass
+            screen = self._session.get_raw_screen()
+            for title in _DSLIST_TITLE_MARKERS:
+                if title in screen:
+                    return title
+            time.sleep(0.25)
+        top = normalize_screen(self._session.get_raw_screen())[:6]
+        raise RuntimeError(
+            "=3.4 did not reach a known DSLIST entry panel "
+            f"(searched titles: {list(_DSLIST_TITLE_MARKERS)}). Top of screen:\n"
+            + "\n".join(top)
+        )
+
     def _fill_3_4_dsname_level(self, value: str) -> None:
-        """Locate the ``Dsname Level . . .`` field on the ISPF 3.4 entry panel
-        and replace its value with ``value`` (uppercased, no member suffix).
+        """Fill the dataset-prefix field on the ISPF 3.4 entry panel.
+
+        Supports both IBM PDF (`Dsname Level . . .` + dot-leader marker) and
+        Rocket RFE (`Data set name prefix ==>` + arrow marker). Probes label
+        strings in order; first match wins.
         """
         rows = normalize_screen(self._session.get_raw_screen())
         client = self._session._client
         assert client is not None
         for r, line in enumerate(rows, start=1):
-            idx = line.find("Dsname Level")
-            if idx < 0:
-                continue
-            tail = line[idx + len("Dsname Level"):]
-            # Skip the dot-leader filler `. . .` then land on the first input col.
-            m = re.search(r"(?:\s\.)+\s", tail)
-            if not m:
-                # Fallback: skip any whitespace.
-                offset = idx + len("Dsname Level")
-                while offset < len(line) and line[offset] == " ":
-                    offset += 1
-                col = offset + 1
-            else:
-                col = idx + len("Dsname Level") + m.end() + 1
-            client.moveTo(r, col)
-            client.delField()
-            client.sendText(value.upper())
-            return
-        raise RuntimeError("Dsname Level field not found on ISPF 3.4 entry panel")
+            for label in _DSLIST_FIELD_LABELS:
+                idx = line.find(label)
+                if idx < 0:
+                    continue
+                col = self._field_input_col(line, idx + len(label))
+                client.moveTo(r, col)
+                client.delField()
+                client.sendText(value.upper())
+                return
+        joined = " ".join(rows[:3])[:240]
+        raise RuntimeError(
+            "DSLIST entry-field label not found on screen "
+            f"(searched labels: {list(_DSLIST_FIELD_LABELS)}). Top: {joined!r}"
+        )
+
+    @staticmethod
+    def _field_input_col(line: str, after: int) -> int:
+        """1-based column where input begins right after a label at ``after``.
+
+        Handles three label-suffix styles:
+          * dot-leader (``Label . . . <input>``)  — IBM PDF
+          * arrow marker (``Label ===> <input>`` or ``==>``)  — RFE / command lines
+          * plain whitespace (fallback)
+        """
+        tail = line[after:]
+        arrow = re.match(r"\s*=+>\s*", tail)
+        if arrow:
+            return after + arrow.end() + 1
+        dot = re.match(r"(?:\s\.)+\s", tail)
+        if dot:
+            return after + dot.end() + 1
+        # plain whitespace
+        i = 0
+        while i < len(tail) and tail[i] == " ":
+            i += 1
+        return after + i + 1
 
     def _ensure_at_ispf_primary(self) -> None:
         for _ in range(14):

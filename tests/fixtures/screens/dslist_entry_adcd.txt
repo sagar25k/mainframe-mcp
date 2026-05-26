@@ -1,0 +1,24 @@
+  Menu  RefList  RefMode  Utilities  Help
+ ------------------------------------------------------------------------------
+                             Data Set List Utility
+                                                                    More:     +
+    blank Display data set list               P Print data set list
+        V Display VTOC information           PV Print VTOC information
+
+ Enter one or both of the parameters below:
+    Dsname Level . . . ADCDC.*
+    Volume serial  . .
+
+ Data set list options
+    Initial View                 Enter "/" to select option
+    1  1. Volume                 /  Confirm Data Set Delete
+       2. Space                  /  Confirm Member Delete
+       3. Attrib                 /  Include Additional Qualifiers
+       4. Total                  /  Display Catalog Name
+                                    Display Total Tracks
+
+ When the data set list is displayed, enter either:
+   "/" on the data set list command field for the command prompt pop-up,
+ Option ===>
+  F1=Help      F2=Split     F3=Exit      F7=Backward  F8=Forward   F9=Swap
+ F10=Actions  F12=Cancel

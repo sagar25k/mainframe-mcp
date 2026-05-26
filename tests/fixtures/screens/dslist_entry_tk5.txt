@@ -1,0 +1,23 @@
+ --------------------------------  RFE DSLIST  ---------------------------------
+ Command ===>
+
+      blank - display data set list
+      ALLOC - allocate a new data set
+
+
+      Data set name prefix ==>
+
+      Volume serial number ==>
+
+
+      Data set list primary commands:  FIND, LOCATE, SRCHFOR, SORT
+
+
+      Data set selection codes
+
+           A - Allocate like   B - Browse          C - Catalog
+           D - Delete          E - Edit            I - Info
+           L - Listcat         R - Rename          S - Short info
+           U - Uncatalog       V - View            Z - Compress
+           / - Browse raw data
+                                                                      6984K FREE
