@@ -76,20 +76,32 @@ def _current_screen_rows() -> list[str]:
 # ── tools ──────────────────────────────────────────────────────────────────
 
 
-@tool_wrapper("capture_baseline", arg_keys=("test_name", "description"))
-def capture_baseline(test_name: str, description: str = "") -> str:
+@tool_wrapper("capture_baseline", arg_keys=("test_name", "description", "ignore_patterns"))
+def capture_baseline(
+    test_name: str,
+    description: str = "",
+    ignore_patterns: str = "",
+) -> str:
     """Append the current screen + the last action to a baseline.
 
     Creates the baseline file on the first call. On subsequent calls,
     ``description`` is only set if the existing baseline's description
     is empty (so repeated captures don't overwrite a prior description
-    with an empty string).
+    with an empty string). ``ignore_patterns`` is merged into the
+    baseline's stored regex list on every call — duplicates are deduped,
+    invalid regex is rejected silently (a typo doesn't take the test
+    offline; it just doesn't mask anything).
 
     Args:
         test_name: Logical name for the test. Stored as
             ``tests/baselines/<safe_name>.yaml``.
         description: Optional one-line description, recorded on first
             capture only.
+        ignore_patterns: Comma-separated regex patterns whose matches
+            are masked out before diffing. Use for time-of-day banners,
+            terminal IDs, job ids, IP addresses — any field that changes
+            between runs but isn't semantically meaningful. Example:
+            ``"DATE \\d{4}/\\d{2}/\\d{2}, TIME \\d{2}:\\d{2}:\\d{2}"``.
     """
     if not test_name or not test_name.strip():
         return "REFUSED: test_name is required"
@@ -111,13 +123,20 @@ def capture_baseline(test_name: str, description: str = "") -> str:
         if description and not baseline.description:
             baseline.description = description
 
+    added_patterns = 0
+    if ignore_patterns:
+        new_patterns = [p for p in (s.strip() for s in ignore_patterns.split(",")) if p]
+        added_patterns = baseline.add_ignore_patterns(new_patterns)
+
     rows = _current_screen_rows()
     baseline.append(rt.last_action, rows)
     rt.baselines.save(baseline)
 
+    note = f" (+{added_patterns} ignore pattern(s))" if added_patterns else ""
     return (
         f"OK: captured frame {len(baseline.frames)} of baseline "
         f"{test_name!r} (action={rt.last_action.kind}:{rt.last_action.value!r})"
+        f"{note}"
     )
 
 
@@ -147,7 +166,7 @@ def run_test(test_name: str) -> str:
     for index, frame in enumerate(baseline.frames, start=1):
         _replay_action(frame.action)
         actual = _current_screen_rows()
-        diffs = diff_screens(frame.screen, actual)
+        diffs = diff_screens(frame.screen, actual, ignore_patterns=baseline.ignore_patterns)
         if diffs:
             failures.append((index, diffs))
 
@@ -196,7 +215,7 @@ def compare_screens(actual: str, baseline_name: str) -> str:
     else:
         actual_rows = format_screen(actual).splitlines()
 
-    diffs = diff_screens(expected, actual_rows)
+    diffs = diff_screens(expected, actual_rows, ignore_patterns=baseline.ignore_patterns)
     if not diffs:
         return f"PASS: actual matches last frame of {baseline_name!r}"
     return f"FAIL: differs from last frame of {baseline_name!r}\n" + format_screen_diff(diffs)

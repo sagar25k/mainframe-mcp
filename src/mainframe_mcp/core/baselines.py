@@ -83,27 +83,57 @@ class Baseline:
     description: str
     created: str
     frames: list[Frame] = field(default_factory=list)
+    # Regex patterns whose matches are masked out of both screens
+    # before a row-by-row diff. Use these for fields that change
+    # between runs but are not semantically meaningful: time-of-day
+    # banners, IP addresses, terminal IDs, job ids, etc. Each pattern
+    # is compiled once per diff call; invalid regex is skipped with
+    # a no-op (so a typo in YAML doesn't take the test offline).
+    ignore_patterns: list[str] = field(default_factory=list)
 
     def append(self, action: FrameAction, screen: Iterable[str]) -> None:
         self.frames.append(Frame(action=action, screen=list(screen)))
 
+    def add_ignore_patterns(self, patterns: Iterable[str]) -> int:
+        """Add unique regex patterns; returns count of new additions."""
+        added = 0
+        existing = set(self.ignore_patterns)
+        for pat in patterns:
+            pat = pat.strip()
+            if not pat or pat in existing:
+                continue
+            self.ignore_patterns.append(pat)
+            existing.add(pat)
+            added += 1
+        return added
+
     def to_yaml(self) -> str:
-        body = {
+        body: dict[str, object] = {
             "name": self.name,
             "description": self.description,
             "created": self.created,
-            "frames": [f.to_dict() for f in self.frames],
         }
+        # Only emit ignore_patterns when present — keeps older baselines
+        # YAML-stable when round-tripped.
+        if self.ignore_patterns:
+            body["ignore_patterns"] = list(self.ignore_patterns)
+        body["frames"] = [f.to_dict() for f in self.frames]
         return yaml.safe_dump(body, sort_keys=False, allow_unicode=True)
 
     @classmethod
     def from_yaml(cls, text: str) -> "Baseline":
         data = yaml.safe_load(text) or {}
+        # YAML that parses to a non-mapping (a bare scalar, a list, etc.)
+        # would crash .get(). Coerce non-mappings to an empty baseline
+        # rather than propagate the AttributeError to the caller.
+        if not isinstance(data, dict):
+            data = {}
         return cls(
             name=str(data.get("name", "")),
             description=str(data.get("description", "")),
             created=str(data.get("created", "")),
             frames=[Frame.from_dict(f) for f in (data.get("frames") or [])],
+            ignore_patterns=[str(p) for p in (data.get("ignore_patterns") or [])],
         )
 
 
@@ -166,20 +196,62 @@ class BaselineStore:
 # ── screen diff ──────────────────────────────────────────────────────────
 
 
-def diff_screens(expected: list[str], actual: list[str]) -> list[tuple[int, str, str]]:
+def _compile_ignore_patterns(patterns: Iterable[str] | None) -> list[re.Pattern[str]]:
+    """Compile regex patterns; skip (with a no-op) any that fail to parse.
+
+    A typo in a YAML-stored pattern should not take the entire test
+    offline — masking is a comparison convenience, not a safety
+    invariant. The bad pattern simply doesn't mask anything.
+    """
+    if not patterns:
+        return []
+    out: list[re.Pattern[str]] = []
+    for pat in patterns:
+        if not pat:
+            continue
+        try:
+            out.append(re.compile(pat))
+        except re.error:
+            continue
+    return out
+
+
+def _mask_row(row: str, compiled: list[re.Pattern[str]]) -> str:
+    """Replace each match with same-length spaces. Same length preserves
+    column alignment so unrelated rows still diff cleanly."""
+    if not compiled:
+        return row
+    masked = row
+    for pat in compiled:
+        masked = pat.sub(lambda m: " " * len(m.group(0)), masked)
+    return masked
+
+
+def diff_screens(
+    expected: list[str],
+    actual: list[str],
+    ignore_patterns: Iterable[str] | None = None,
+) -> list[tuple[int, str, str]]:
     """Return ``[(row_1based, expected, actual), ...]`` for differing rows.
 
     Rows are compared after right-strip so trailing-whitespace noise from
-    different ISPF versions doesn't trip the diff. The returned list is
-    empty when the two screens match.
+    different ISPF versions doesn't trip the diff. When ``ignore_patterns``
+    is supplied, each regex match is replaced with same-length spaces in
+    both screens before comparison — so e.g. time-of-day fields that
+    change between runs don't surface as diff rows. The returned tuples
+    contain the ORIGINAL (unmasked) row text so the operator can see
+    exactly what differed.
     """
+    compiled = _compile_ignore_patterns(ignore_patterns)
     out: list[tuple[int, str, str]] = []
     rows = max(len(expected), len(actual))
     for i in range(rows):
-        exp = (expected[i] if i < len(expected) else "").rstrip()
-        act = (actual[i] if i < len(actual) else "").rstrip()
-        if exp != act:
-            out.append((i + 1, exp, act))
+        exp_raw = (expected[i] if i < len(expected) else "").rstrip()
+        act_raw = (actual[i] if i < len(actual) else "").rstrip()
+        exp_cmp = _mask_row(exp_raw, compiled).rstrip()
+        act_cmp = _mask_row(act_raw, compiled).rstrip()
+        if exp_cmp != act_cmp:
+            out.append((i + 1, exp_raw, act_raw))
     return out
 
 

@@ -648,32 +648,82 @@ signature-based detection — see `core/ispf_dataset.py`
 2. JCL submission is **WRITE-tier** because it consumes mainframe resources, but checking job status and reading SYSOUT is READ-tier.
 3. Job IDs are tracked in a session-local list so Claude can refer to "the last job."
 
+**Status:** Code complete, 249 unit tests passing. Live verification
+partial: 1/12 acceptance cases verified (READ-mode gate refusal); the
+remaining 11 cases are deferred pending ADCD session-table
+availability. See §14.1 for the saturation observation that drove
+the deferral.
+
 **Acceptance criteria:**
 
-- Submitting an ALLOCATE JCL succeeds and returns a job ID.
-- Checking status returns "RUNNING" then "OUTPUT" then return code.
-- Fetching SYSOUT of a failed compile shows the error messages.
-- An abend in SYSOUT triggers `detect_abend` and is highlighted in the response.
+- ✅ Submitting an ALLOCATE JCL succeeds and returns a job ID. (Code
+  verified via 40 `test_job_runner` / `test_job_tools` unit cases;
+  one live submit succeeded in the partial Phase 4 sweep.)
+- ⏸ Checking status returns "RUNNING" then "OUTPUT" then return code.
+  (Code: `JobRunner.status` returns raw TSO STATUS labels per §14.6;
+  unit-tested. Live deferred.)
+- ⏸ Fetching SYSOUT of a failed compile shows the error messages.
+  (Code: `fetch_sysout` returns spool body + RC header; unit-tested.
+  Live deferred.)
+- ⏸ An abend in SYSOUT triggers `detect_abend` and is highlighted.
+  (Code: `_apply_change` + `fetch_sysout` trip `abend_state.trip()`
+  on abend codes; the bare-word path now requires a structural
+  context marker so screen-scrollback occurrences of "ABEND" (e.g. a
+  job whose jobname happens to be ABEND) don't false-trip. 12 new
+  guard tests in `test_abend.py`. Live deferred.)
 
 ### Phase 5 — Testing automation
+
+**Status:** ✅ Code complete and offline-verified. `scripts/phase5_verify.py`
+passes 23/23 acceptance checks (offline / mock-session). Live ISPF
+flow capture deferred to a combined Phase 4+5 live sweep when ADCD
+session table is available.
 
 **Goal:** Regression-test mainframe applications.
 
 **Deliverables:**
 
-1. **`tools/test_tools.py`**:
-   - `capture_baseline(test_name, screens=[])` — records the expected screen sequence for a flow.
-   - `run_test(test_name)` — replays the recorded keystrokes, captures actual screens, computes diff.
-   - `compare_screens(actual, baseline)` — structured diff highlighting fields that differ.
-   - `list_baselines()`, `delete_baseline(name)`.
-2. Baselines stored in `tests/baselines/<test_name>.yaml`.
-3. **`servers/test_server.py`** — separate `FastMCP("mainframe-test")` server.
+1. **`tools/test_tools.py`** (5 tools, all READ-tier with respect to
+   mainframe state — record/replay does not write to the host):
+   - `capture_baseline(test_name, description="", ignore_patterns="")` —
+     appends one frame (last action + current screen) to the named
+     baseline. Optional comma-separated regex `ignore_patterns` are
+     merged into the baseline on every call (deduped, invalid regex
+     silently skipped).
+   - `run_test(test_name)` — replays each recorded action and diffs
+     the live screen against the recorded screen, honoring the
+     baseline's `ignore_patterns`. Returns `PASS:` or `FAIL:` with a
+     per-frame row diff.
+   - `compare_screens(actual, baseline_name)` — ad-hoc diff against
+     the LAST frame of a stored baseline.
+   - `list_baselines()`, `delete_baseline(name, confirm_token)` —
+     delete is two-call CONFIRM-tier (irreversible).
+2. Baselines stored as YAML in `tests/baselines/<test_name>.yaml`
+   (one file per test, human-diffable in git). Schema includes
+   optional top-level `ignore_patterns: [<regex>, ...]` for masking.
+3. **`servers/test_server.py`** — separate `FastMCP("mainframe-test")`
+   server, loaded only when `MAINFRAME_MODE=TEST`. Audit log entries
+   from this server are tagged so test-mode activity is separable
+   from production read/write traffic.
+
+**Diff algorithm:** line-by-line screen comparison after right-strip.
+When the baseline carries `ignore_patterns`, each regex match is
+replaced with same-length spaces in BOTH screens before the
+comparison — so e.g. a time-of-day field that drifts between runs
+doesn't surface as a diff. The returned diff tuples carry the
+original (unmasked) row text so operators see exactly what changed.
 
 **Acceptance criteria:**
 
-- Recording a 3-screen ISPF navigation flow creates a baseline file.
-- Replaying it against the same target produces "PASS."
-- Replaying against an intentionally-changed screen produces a clear diff and "FAIL."
+- ✅ Recording a 3-screen ISPF navigation flow creates a baseline
+  file. (verified offline in `scripts/phase5_verify.py` case A.)
+- ✅ Replaying it against the same target produces `PASS:`. (case B.)
+- ✅ Replaying against an intentionally-changed screen produces a
+  clear diff and `FAIL:`. (case C, with the changed token surfacing
+  in the row diff output.)
+- ✅ `ignore_patterns` mask a time-of-day field so an expected
+  between-run drift is excluded; real divergence still surfaces.
+  (case D — bonus criterion added per Phase 5 environmental note.)
 
 ---
 
@@ -978,8 +1028,36 @@ implementation or is a strict superset of the spec behaviour.
 The target host is **ADCD z/OS 1.10 at `147.93.154.32:23`**. Phases 1,
 2, and 3 are live-verified against this host as userid `ADCDC`. Phase 3
 acceptance pass (8/8) is captured by the git tag
-`phase-3-live-verified`. 239 unit tests pass. Phase 4 is code-complete
-with live verification deferred to its own end-of-phase batch run.
+`phase-3-live-verified`. **249 unit tests pass.** Phase 5 acceptance
+sweep passes 23/23 offline via `scripts/phase5_verify.py` (no host
+required for record/replay logic).
+
+**Phase 4** is code-complete; 1/12 live acceptance cases verified
+(READ-mode gate refusal). Remaining 11 cases require an unblocked
+ADCDC login window. **Deferred** because ADCD's TSO session table
+saturated during iterative live-verification attempts — see §14.1.1.
+
+#### 14.1.1 Saturation pattern observed during Phase 4 verify
+
+Each `(dirty)` disconnect during iterative debugging leaves a TSO
+session in the dangling state. ADCD reclaims dangling sessions on its
+default TSO timeout (15-30 min). When several debug iterations happen
+in quick succession (e.g. fixing a script bug, re-running, fixing
+another, re-running again), the orphan-creation rate outpaces the
+timeout-reclaim rate. Once the session table for the userid is
+saturated, every new `LOGON` returns
+`IKJ56425I LOGON rejected, UserId <userid> already logged on` and
+the in-band `force_cleanup()` + Reconnect=S path can't keep up.
+
+**Mitigation:** space verification runs across hours, not minutes.
+Clean disconnect at the end of each run. If saturation occurs, only
+two paths clear it: wait for the host timeout, or operator-console
+`F TSO,USER=<userid>,LOGOFF`. The plugin code is correct in all paths
+observed; the saturation is purely a host-side state problem.
+
+Phase 4 live verify will be re-attempted in a single combined sweep
+with Phase 5 once the host has at least 4 hours of uninterrupted
+quiet time. Until then, the 1/12 + offline coverage stands.
 
 ### 14.2 Three write transports (FTP + JCL + ISPF) instead of FTP-only
 

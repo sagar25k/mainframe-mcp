@@ -184,3 +184,116 @@ def test_format_screen_diff_includes_expected_and_actual():
     assert "row 5" in out
     assert "expected here" in out
     assert "actual there" in out
+
+
+# ── ignore_patterns: regex masking before diff ────────────────────────────
+
+
+def test_diff_screens_masks_simple_pattern():
+    """Time-of-day field differs between runs but is masked out."""
+    a = [" 1| Banner TIME 12:34:56 today"]
+    b = [" 1| Banner TIME 09:01:22 today"]
+    assert diff_screens(a, b, ignore_patterns=[r"TIME \d{2}:\d{2}:\d{2}"]) == []
+
+
+def test_diff_screens_masks_multiple_patterns():
+    a = [" 1| TERM=LCL703 DATE 2026/05/27"]
+    b = [" 1| TERM=LCL999 DATE 2026/06/01"]
+    out = diff_screens(
+        a, b,
+        ignore_patterns=[r"TERM=LCL\d{3}", r"DATE \d{4}/\d{2}/\d{2}"],
+    )
+    assert out == []
+
+
+def test_diff_screens_does_not_mask_outside_pattern():
+    """A pattern only masks its own match; other text still diffs."""
+    a = [" 1| TIME 12:34:56 status=OK"]
+    b = [" 1| TIME 09:01:22 status=FAIL"]
+    diffs = diff_screens(a, b, ignore_patterns=[r"TIME \d{2}:\d{2}:\d{2}"])
+    assert len(diffs) == 1
+    assert diffs[0][0] == 1
+    # Returned tuple holds the ORIGINAL row text, not the masked form.
+    assert "status=OK" in diffs[0][1]
+    assert "status=FAIL" in diffs[0][2]
+
+
+def test_diff_screens_ignores_invalid_regex_silently():
+    """A bad pattern is skipped — it must not raise and must not take
+    the entire diff offline."""
+    a = [" 1| ALPHA"]
+    b = [" 1| BETA"]
+    diffs = diff_screens(a, b, ignore_patterns=["[unclosed", r"\b\w+\b"])
+    # The valid pattern \b\w+\b masks every word → both rows mask to spaces.
+    assert diffs == []
+
+
+def test_diff_screens_empty_ignore_patterns_is_identity():
+    a = [" 1| HI"]
+    b = [" 1| BYE"]
+    no_ignore = diff_screens(a, b)
+    with_empty = diff_screens(a, b, ignore_patterns=[])
+    with_none = diff_screens(a, b, ignore_patterns=None)
+    assert no_ignore == with_empty == with_none
+
+
+def test_baseline_ignore_patterns_roundtrip_yaml():
+    b = Baseline(name="t", description="", created="", ignore_patterns=[r"\d+"])
+    b.append(FrameAction.none(), [" 1| 12345"])
+    text = b.to_yaml()
+    parsed = Baseline.from_yaml(text)
+    assert parsed.ignore_patterns == [r"\d+"]
+
+
+def test_baseline_yaml_without_ignore_patterns_decodes_to_empty_list():
+    """Older baselines (pre-Phase-5-hardening) have no ignore_patterns
+    key; they must load with an empty list, not raise."""
+    yaml_text = (
+        "name: legacy\n"
+        "description: ''\n"
+        "created: ''\n"
+        "frames: []\n"
+    )
+    b = Baseline.from_yaml(yaml_text)
+    assert b.ignore_patterns == []
+
+
+def test_baseline_add_ignore_patterns_dedupes():
+    b = Baseline(name="t", description="", created="")
+    added1 = b.add_ignore_patterns(["A", "B"])
+    added2 = b.add_ignore_patterns(["A", "C"])
+    assert added1 == 2
+    assert added2 == 1  # only C is new
+    assert b.ignore_patterns == ["A", "B", "C"]
+
+
+def test_baseline_add_ignore_patterns_strips_and_skips_empty():
+    b = Baseline(name="t", description="", created="")
+    b.add_ignore_patterns(["  spaced  ", "", "   "])
+    assert b.ignore_patterns == ["spaced"]
+
+
+# ── corruption / missing-file resilience ──────────────────────────────────
+
+
+def test_baseline_from_malformed_yaml_returns_empty_baseline():
+    """A corrupt YAML file should not crash the loader — return a
+    fresh empty Baseline so callers see 'no frames' and surface a
+    clean error rather than an unhandled exception."""
+    # PyYAML parses scalar/string yaml as the literal string, not a dict.
+    # from_yaml handles that path by returning empty Baseline.
+    b = Baseline.from_yaml("just a string with no structure")
+    assert b.frames == []
+    assert b.ignore_patterns == []
+
+
+def test_store_load_corrupt_file_raises_yaml_error(store, tmp_path):
+    """A truly corrupt YAML file (syntax error) raises — caller must
+    handle it. This documents the contract rather than asserting silent
+    recovery (which would hide real corruption)."""
+    import yaml as _yaml
+    path = store._path("broken")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("- this : is : not : valid : yaml : :", encoding="utf-8")
+    with pytest.raises(_yaml.YAMLError):
+        store.load("broken")
