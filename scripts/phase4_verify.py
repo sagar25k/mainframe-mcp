@@ -372,26 +372,34 @@ def main() -> int:
     ))
 
     # ── Case 7: fetch_sysout HELLO ───────────────────────────────────────
-    step("7) fetch_sysout(hello_job) — clean RC, no abend, real spool content")
+    step("7) fetch_sysout(hello_job) — positive proof of clean execution")
     if hello_job is None:
         results.append(expect("hello_job present", False))
     else:
         fs = job_tools.fetch_sysout(hello_job)
-        print(fs[:500])
+        print(fs[:600])
         hdr = fs.splitlines()[0] if fs else ""
         body = fs[len(hdr):]
         body_upper = body.upper()
-        # Real HELLO spool contains JES2 markers + step-executed message.
-        spool_markers = (
-            "IEF142I" in body_upper        # step was executed
-            or "$HASP165" in body_upper    # job ended
-            or "COND CODE 0000" in body_upper
-            or "IEFACTRT" in body_upper    # job termination accounting
+        # Positive proof the job actually ran cleanly. Require IEF142I
+        # (step-was-executed) AND COND CODE 0000 (or RC=0 line). Absence
+        # of error markers is NOT sufficient — a job that JES rejected
+        # without ever running also has "no errors" in its (empty) spool.
+        step_executed = "IEF142I" in body_upper
+        clean_rc = (
+            "COND CODE 0000" in body_upper
+            or " RC=0 " in body_upper
+            or " RC=0\n" in body_upper
         )
         results.append(expect(
-            "spool body contains real job-termination markers",
-            spool_markers,
-            f"markers_seen={spool_markers}",
+            "spool body proves step was executed (IEF142I)",
+            step_executed,
+            f"IEF142I seen: {step_executed}",
+        ))
+        results.append(expect(
+            "spool body shows clean RC (COND CODE 0000)",
+            clean_rc,
+            f"clean_rc seen: {clean_rc}",
         ))
         results.append(expect(
             "no ABEND DETECTED marker on clean job",

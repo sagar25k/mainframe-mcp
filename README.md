@@ -433,6 +433,68 @@ Set it once with a small helper script (`scripts/set_password.py`); never type i
 
 ---
 
+## 7a. Known environmental requirements (host-side)
+
+The plugin runs against IBM z/OS hosts in general, but certain JES2 /
+TSO / RACF defaults are not universal. Both items below were
+discovered during live verification on the ADCD z/OS 1.10 instance
+at `147.93.154.32:23` and apply to any host with similar JES2 /
+RACF configuration. Plugin code handles them; this section documents
+them so future operators (and future maintainers) know what to expect.
+
+### 7a.1 JOB-card jobname must start with the submitter's userid
+
+ADCD's RACF JES2 rule rejects any job whose JOB-card `jobname` does
+not begin with the userid running the submit, with:
+
+```
+IKJ56328I JOB <jobid> REJECTED - JOBNAME MUST BE YOUR USERID
+                                 OR MUST START WITH YOUR USERID
+```
+
+The rejection happens at JCL conversion time, **after** JES2 has
+already assigned a job id, so the symptom in logs is a submitted job
+that reaches `NOT FOUND` status almost immediately and never produces
+a step-execution spool. Code handling:
+
+- **For internally-generated jobnames** (`make_jobname()` used by
+  the IEBGENER / IEBUPDTE write transport and by Phase 3/4 verify
+  bootstrap), the userid is passed in and prefixed onto an 8-char
+  hex-suffixed jobname (e.g. `ADCDC123`). See
+  [core/jcl_writer.py](src/mainframe_mcp/core/jcl_writer.py) and
+  `tests/test_jcl_writer.py` userid-prefix cases.
+- **For user-supplied JCL members** (Phase 4 `submit_jcl(pds_member)`),
+  the JCL author is responsible for the inner JOB-card jobname. Use a
+  jobname that starts with your userid (e.g. `//ADCDCH JOB ...` for
+  userid ADCDC). The plugin cannot edit user JCL on submit.
+
+### 7a.2 Aggressive JES2 spool purge on z/OS 1.10
+
+ADCD's JES2 purges job spool quickly after job termination — often
+before the plugin can issue its `OUTPUT jobid` retrieval command,
+even when the request follows the `ON OUTPUT QUEUE` state
+immediately. The plugin handles this with a two-layer verification
+contract (see §14.8 "Write verification semantics"): host-state
+read-back via `member_exists()` is the ground truth for write
+operations, and the JES2 RC is treated as best-effort diagnostic
+only. Operators should not be alarmed by `note: JES spool was
+unreadable; success confirmed by read-back probe` messages — that
+is the verified-by-host-state success path.
+
+### 7a.3 Long-lived TSO sessions and ADCD's session table
+
+A `(dirty)` disconnect leaves a TSO session in the dangling state.
+ADCD reclaims dangling sessions on its default TSO timeout
+(typically 15-30 min) or via the operator console
+`F TSO,USER=<userid>,LOGOFF`. The plugin's `force_cleanup()` tool
+tries an in-band recovery first; if multiple orphans accumulate
+(e.g. during an iterative debug session), the session table can
+saturate and new logons return `IKJ56425I LOGON rejected, UserId
+<userid> already logged on`. Wait for the timeout or use the
+console MODIFY command — there is no other in-band escape.
+
+---
+
 ## 8. Implementation phases
 
 Each phase is independently shippable. Do not start a phase until the prior phase's acceptance criteria pass.
