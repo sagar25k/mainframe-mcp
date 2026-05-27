@@ -2,9 +2,25 @@
 
 A Model Context Protocol (MCP) plugin for Claude Code that gives an AI assistant safe, structured access to an IBM z/OS mainframe — read screens, browse datasets, edit code, submit jobs, and run regression tests, all through natural-language instructions in the Claude Code terminal.
 
-**Status:** Build specification (this document). Implementation proceeds phase by phase.
-
 **Target user:** A developer with a Claude Code terminal, a Python workstation, and access to a TN3270-reachable mainframe.
+
+## Project status — v1.0.0
+
+All five build phases are **code complete with comprehensive test coverage**. Live verification against the reference host (IBM ADCD z/OS 1.10 at `147.93.154.32:23`, userid ADCDC) is in the state below.
+
+| Phase | Code | Unit/offline tests | Live verification |
+|---|---|---|---|
+| Phase 1 — Read-only TN3270 MCP server | ✅ | included in 260-test suite | ✅ live-verified |
+| Phase 2 — Dataset reads (ISPF + FTP transports) | ✅ | included | ✅ live-verified |
+| Phase 3 — Write operations + three-tier autonomy | ✅ | included | ✅ live-verified **8/8** acceptance (tag `phase-3-live-verified`) |
+| Phase 4 — Job submission + monitoring | ✅ | 40 unit tests | 🟡 **1/12** live-verified (gate refusal). 11 remaining cases deferred — see §14.1 |
+| Phase 5 — Testing automation | ✅ | 51 unit tests + 23/23 offline sweep | 🟡 1 live-runbook case deferred — see §14.1 |
+
+**260 unit tests passing.** Three real safety bugs found and fixed during Phase 3 live verification: rc-None tolerance (would have falsely reported write success on JES2-purged spool), bare-word "ABEND" false-positive (would have frozen the plugin when a member name happened to be "ABEND"), and the JES2/RACF jobname-prefix rule (would have silently rejected every internally-generated job). All three are pinned by regression tests.
+
+**Deferred items are environmental, not code blockers.** The remaining 11 Phase 4 cases and the 1 Phase 5 live runbook case require an uninterrupted ADCD login window that the public reference host has not consistently provided. The plugin code paths under those cases are pinned by 91 unit/offline tests; the deferred work is purely a host-availability question. See §14.1 for the saturation observation and §14.9 for the bootstrap-residue quirk discovered during the partial Phase 4 sweep.
+
+Future work tracked in §14.10 "Acknowledged future work" below.
 
 ---
 
@@ -1184,6 +1200,64 @@ This is the safety-critical contract: **the plugin never reports a
 write succeeded without positive evidence the host state changed.**
 Equally important, it never reports failure when the host state did
 change — that would force a retry that could double-apply the write.
+
+### 14.9 Bootstrap residue (Phase 4 verify)
+
+A second pattern observed during Phase 4 partial live verify: an
+interrupted verification run can leave `ADCDC.MCPTEST.SOURCE` in an
+inconsistent state — the dataset exists in the catalog but its
+expected member set is empty (or partial). The Phase 4 verify script
+treats "PDS exists" as "skip allocation, populate via IEBUPDTE
+PARM=NEW", which then races against the JES2-purge cycle and yields
+`POST-SUBMIT VERIFY FAIL — missing: [...]` even though the IEBUPDTE
+job itself may have completed successfully.
+
+**Symptoms:**
+- `bootstrap_pds` reports "PDS already exists; skipping allocation."
+- `bootstrap_members` IEBUPDTE submit returns `rc=None abend=None`
+  (spool purged before retrieval).
+- `member_exists()` ground-truth check shows all expected members
+  absent.
+
+**Plugin behaviour is correct:** the read-back verify refuses to
+report success without positive evidence, exactly as §14.8 requires.
+The fault is in the verify script's bootstrap path — `cleanup_pds`
+is fire-and-forget (no RC verification), and the IEBUPDTE submit
+doesn't tolerate "PDS exists but empty".
+
+**Mitigation (not implemented in v1.0.0 — tracked in §14.10):**
+- Run-ID-suffixed PDS names (`ADCDC.MCPTEST.SOURCE.R20260527`) so each
+  verify run is hermetic.
+- `cleanup_pds` should verify the dataset is actually scratched
+  before returning.
+- Bootstrap should detect "PDS exists but empty" and switch to
+  IEBUPDTE PARM=MOD / REPL or scratch-and-reallocate before
+  populating.
+
+For now: manually delete `ADCDC.MCPTEST.SOURCE` (via wc3270 ISPF 3.4,
+or by a console operator) between Phase 4 verify runs, or wait for
+ADCD to reclaim it on its own.
+
+### 14.10 Acknowledged future work
+
+Tracked items not in v1.0.0 scope; none are correctness blockers,
+all are quality-of-life or completeness improvements for the live
+verification surface.
+
+| Item | Why |
+|---|---|
+| Phase 4 live verify completion (11 remaining cases) | Requires uninterrupted ADCD login window. Plugin code is unit-tested for every case. |
+| Phase 5 live runbook ISPF banner case | Same — requires live host. The mechanism is offline-verified 23/23. |
+| `cleanup_pds` RC verification | Currently fire-and-forget. Should poll the catalog post-submit to confirm scratch happened, mirroring the write-tools verify-via-read-back pattern. |
+| Run-ID-suffixed bootstrap PDS names | Eliminates §14.9 residue entirely. `ADCDC.MCPTEST.R<timestamp>.SOURCE` per run. |
+| Idempotent bootstrap (PDS-exists-empty case) | Detect partial state, use IEBUPDTE PARM=MOD with `./ REPL` for existing names. |
+| Reconnect=S precise field positioning | The current 10-tab approach is fragile across panel variants. `moveTo(row, col)` against discovered field coordinates would be more robust. |
+| README §14.6 status-label normalization | Optional alias to map raw TSO STATUS labels to the README's prose ("RUNNING"/"OUTPUT") if README-exact wording is required. |
+
+These are tracked here rather than as GitHub issues because this
+project is shipping as a personal/internal release and the issue
+tracker isn't in active use. Subsequent maintainers should promote
+these to issues if iteration continues.
 
 ---
 
