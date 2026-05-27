@@ -156,17 +156,31 @@ class IspfDatasetAdapter:
             except Exception:
                 pass
 
-            # Step 5: locate member row on the member list.
+            # Step 5: locate member row on the member list. PDS may have
+            # many pages of members; use the ISPF LOCATE primary command to
+            # jump the visible window to the target member rather than
+            # scrolling page-by-page.
             rows = normalize_screen(self._session.get_raw_screen())
             if self._mentions_not_found(rows) or self._screen_says_empty_member_list(rows):
-                # Back out cleanly.
                 self._session.send_aid("PF3")
                 time.sleep(0.3)
                 self._session.send_aid("PF3")
                 time.sleep(0.3)
                 self._return_to_ispf_primary()
                 raise DatasetNotFound(pds_member)
+
             member_row = self._find_row_with(rows, member, exact_member=True)
+            if member_row is None:
+                # Try LOCATE <member> on the Command ===> line.
+                self._issue_member_list_locate(member)
+                time.sleep(0.4)
+                try:
+                    client.waitForField()
+                except Exception:
+                    pass
+                rows = normalize_screen(self._session.get_raw_screen())
+                member_row = self._find_row_with(rows, member, exact_member=True)
+
             if member_row is None:
                 self._session.send_aid("PF3")
                 time.sleep(0.3)
@@ -198,6 +212,30 @@ class IspfDatasetAdapter:
                 time.sleep(0.3)
         self._return_to_ispf_primary()
         return "\n".join(content_lines)
+
+    def _issue_member_list_locate(self, member: str) -> None:
+        """Type ``LOCATE <member>`` on the member-list Command ===> line.
+
+        ISPF's LOCATE primary command on a member-list panel scrolls the
+        list to make the named member visible. Used by read_member when
+        the target member is not on the initial page of the list.
+        """
+        rows = normalize_screen(self._session.get_raw_screen())
+        client = self._session._client
+        assert client is not None
+        for r, line in enumerate(rows, start=1):
+            idx = line.find("Command ===>")
+            if idx < 0:
+                continue
+            col = idx + len("Command ===>") + 2  # 1-based col after "===> "
+            client.moveTo(r, col)
+            client.delField()
+            client.sendText(f"LOCATE {member.upper()}")
+            client.sendEnter()
+            return
+        # No command line found — try a blunt sendText fallback.
+        client.sendText(f"LOCATE {member.upper()}")
+        client.sendEnter()
 
     def _fill_process_option_field(self, value: str) -> None:
         """Fill the ``Process Option . . . .`` field on the log-disposition panel."""
