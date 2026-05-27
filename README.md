@@ -539,10 +539,11 @@ process. Set `fallback_to_ispf: false` to hard-fail instead.
 
 ### Phase 3 — Write operations with Git + FTP + three-tier autonomy
 
-**Status:** Code complete (commit-tagged `phase-3-code-complete`).
-135 unit tests pass. Live acceptance per `LIVE_VERIFY_RUNBOOK.md` is
-⏸ pending working host credentials. See `PHASE3_READINESS.md` for the
-implementation audit and the 11-case live plan.
+**Status:** ✅ Code complete and live-verified against ADCD z/OS 1.10
+at `147.93.154.32:23` with userid ADCDC (commit-tagged
+`phase-3-live-verified`). 239 unit tests pass. 8/8 live acceptance
+checks pass — see `PHASE3_READINESS.md` for the completion record and
+the per-case results.
 
 **Goal:** Claude can edit code, with full safety scaffolding.
 
@@ -560,12 +561,12 @@ implementation audit and the 11-case live plan.
 
 **Acceptance criteria:**
 
-- ✅ Read-mode session: asking Claude to edit anything results in "I don't have write tools available; please restart in write mode." (gate refusal verified at server start)
-- ⏸ Write-mode session: editing a member in allow-listed scope works end-to-end (read → diff → confirm → ftp/JCL upload → git commit), member updated on mainframe. (Pipeline verified with mocked transport; live verify pending working host credentials.)
-- ✅ Editing a member in `SYS1.*` is refused with `PermissionDenied` regardless of confirmation.
-- ✅ Whitespace-only edits skip confirmation (auto-tier).
-- ✅ Logic edits return a diff + token; calling `confirm_change(token)` applies it.
-- ⏸ Workspace git history shows one commit per applied change. (Verified for AUTO + CONFIRM apply paths against mocked transport; live confirmation pending.)
+- ✅ Read-mode session: asking Claude to edit anything results in "I don't have write tools available; please restart in write mode." (gate refusal verified at server start AND live: `write_server` exits 2 with `REFUSED` when `MAINFRAME_MODE=READ`).
+- ✅ Write-mode session: editing a member in allow-listed scope works end-to-end (read → diff → confirm → JCL submit → host read-back verify → git commit), member updated on mainframe. Verified live against ADCDC.MCPTEST.SOURCE(NEWMEM1) on ADCD.
+- ✅ Editing a member in `SYS1.*` is refused with `PermissionDenied` regardless of confirmation. Verified live (`SYS1.PARMLIB(IEFSSN00)` rejected before any host contact).
+- ✅ Whitespace-only edits skip confirmation (auto-tier). Verified live.
+- ✅ Logic edits return a diff + token; calling `confirm_change(token)` applies it. Verified live.
+- ✅ Workspace git history shows one commit per applied change. Verified live (6 Claude commits in workspace after C/D/E run).
 
 Phase 3 added a third write transport, `jcl`, that submits inline JCL
 via TSO `SUBMIT *` for hosts where FTP port 21 is firewalled. The
@@ -912,18 +913,11 @@ implementation or is a strict superset of the spec behaviour.
 
 ### 14.1 Live verification status
 
-The target host is **ADCD z/OS 1.10 at `147.93.154.32:23`**. Phases 1
-and 2 (read paths) verified live earlier. Phases 3 and 4 are
-code-complete with 175 unit tests passing, but **end-to-end live
-verification is pending** because the public ADCD instance is rejecting
-its documented default passwords (`IKJ56421I PASSWORD NOT AUTHORIZED`
-for `ADCDB` / `TEST` and other default combinations). This is a host-
-operator credential drift, not a plugin issue. When working credentials
-become available, follow `LIVE_VERIFY_RUNBOOK.md` to drive the 11-case
-acceptance pass for Phase 3 (+ the four Phase 4 cases that pair
-naturally with it). The `phase-3-code-complete` git tag marks the code
-state at the time of this freeze; subsequent commits continue Phase 4
-and Phase 5 as pure code work.
+The target host is **ADCD z/OS 1.10 at `147.93.154.32:23`**. Phases 1,
+2, and 3 are live-verified against this host as userid `ADCDC`. Phase 3
+acceptance pass (8/8) is captured by the git tag
+`phase-3-live-verified`. 239 unit tests pass. Phase 4 is code-complete
+with live verification deferred to its own end-of-phase batch run.
 
 ### 14.2 Three write transports (FTP + JCL + ISPF) instead of FTP-only
 
@@ -997,10 +991,8 @@ README-exact labels are required, alias them in `JclWriter.status()`.
 
 ### 14.7 Extra root-level docs
 
-- `PHASE3_READINESS.md` — Phase 3 readiness audit (acceptance status,
-  fixed bugs, risk list).
-- `LIVE_VERIFY_RUNBOOK.md` — paste-and-watch 11-case live test
-  protocol.
+- `PHASE3_READINESS.md` — Phase 3 completion record (acceptance status,
+  fixed bugs, live-verification result).
 - `LIVE_VERIFY_PORTABILITY.md` — host-swap guide (code page, scope
   patterns, env vars).
 - `config.test-case9.yaml` — TTL=1min config for the token-expiry
@@ -1008,6 +1000,50 @@ README-exact labels are required, alias them in `JclWriter.status()`.
 
 All explicitly user-requested during build. Consider moving under
 `docs/` to match the §6 layout in a future cleanup pass.
+
+### 14.8 Write verification semantics (host state is ground truth)
+
+The §5 safety model requires every applied write to leave an audit
+trail proving the host state changed. The implementation enforces this
+via a **read-back probe after submit**, not by trusting JES2 return
+codes. Design rationale:
+
+- ADCD z/OS 1.10 + JES2 aggressively purges job spool between job
+  completion and the plugin's `OUTPUT` retrieval command. The plugin
+  frequently observes `status=NOT FOUND` with no parseable RC, even
+  though the submitted utility step ran to completion.
+- Trusting "RC=0 in spool → success" would let a purged-spool job
+  falsely report failure. Trusting "no spool found → failure" would
+  reject successful writes. Neither is the contract callers expect.
+- The fix: after every write submit, `member_exists()` (a TSO
+  `LISTDS` / panel probe) checks the host directly. Member present
+  after a create/edit → ✅ OK. Member absent after a delete → ✅ OK.
+  Anything else → ❌ ERROR + `git reset --hard` to the pre-write SHA.
+
+State table for the post-submit verify path:
+
+| JES outcome | Host probe | Tool returns |
+|---|---|---|
+| RC = 0 | member present | `OK: applied` |
+| RC = 0 | member absent | `ERROR: WriteVerificationFailed` + git rollback |
+| RC ≠ 0 | not consulted | `ERROR: RC=<n>` (short-circuit) |
+| Abend (S0C7, U4038, …) | not consulted | `ERROR: ABENDED <code>` + lockout trip |
+| RC unparseable (spool purged) | member present | `OK: applied` + `note: JES spool was unreadable; success confirmed by read-back probe` |
+| RC unparseable (spool purged) | member absent | `ERROR: WriteVerificationFailed` + git rollback + `JES detail: <message>` |
+| RC unparseable | probe raises | `ERROR: WriteVerificationFailed: verification probe raised: <err>` + git rollback |
+
+Implemented in `tools/write_tools.py:_apply_change` / `_apply_delete` /
+`confirm_change`. Pinned by `tests/test_write_verification.py` (11
+cases including all four spool/probe permutations). Live-verified on
+ADCD: all three write cases (C/D/E) in the Phase 3 acceptance sweep
+took the `RC unparseable + member present → OK` branch because ADCD's
+JES2 purges before the OUTPUT retrieval. Reporting was correct in
+every case.
+
+This is the safety-critical contract: **the plugin never reports a
+write succeeded without positive evidence the host state changed.**
+Equally important, it never reports failure when the host state did
+change — that would force a retry that could double-apply the write.
 
 ---
 

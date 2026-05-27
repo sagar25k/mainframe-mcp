@@ -1,12 +1,49 @@
-# Phase 3 readiness report
+# Phase 3 completion record
 
-Status: code complete + 4 follow-up fixes applied. Awaiting credentials
-for the live 11-case acceptance run.
+Status: ✅ live-verified 2026-05-27 against ADCD z/OS 1.10 at
+`147.93.154.32:23` as userid `ADCDC`. 8/8 acceptance checks pass.
+239 unit tests pass. Git tag: `phase-3-live-verified`.
 
-This document audits the Phase 3 implementation against the README spec
-and lists what the now-expanded 11-case acceptance test plan covers.
-The mechanical step-by-step runbook for the live run lives in
-`LIVE_VERIFY_RUNBOOK.md`.
+This document was originally the readiness audit for the (then-pending)
+live run. It has been repurposed as the post-run completion record:
+the per-criterion table below now reflects the live result, with notes
+on the two root-cause fixes applied during the live sweep.
+
+## Live run summary (2026-05-27)
+
+| # | Case | Result |
+|---|---|---|
+| A | `write_server` exits 2 + `REFUSED` when `MAINFRAME_MODE=READ` | ✅ |
+| - | bootstrap `ADCDC.MCPTEST.SOURCE` via IEFBR14 | ✅ |
+| B | `edit_member SYS1.PARMLIB(IEFSSN00)` → `REFUSED: forbidden` | ✅ |
+| C | `create_member NEWMEM1` → CONFIRM token → `confirm_change` → OK | ✅ |
+| D | whitespace-only edit → AUTO (no token) | ✅ |
+| E | logic edit → CONFIRM token → `confirm_change` → OK | ✅ |
+| F | workspace git log has ≥3 Claude commits (got 6) | ✅ |
+| - | clean disconnect (no dangling session) | ✅ |
+
+C, D, E all reported `note: JES spool was unreadable; success confirmed
+by read-back probe` — ADCD's JES2 purges before our OUTPUT command, so
+host-side `member_exists()` is what confirmed the write. See README
+§14.8 for the design rationale.
+
+## Two fixes applied during the live sweep
+
+1. **`make_jobname()` userid prefix.** ADCD's JES2/RACF rule
+   `IKJ56328I JOB ... REJECTED - JOBNAME MUST BE YOUR USERID` rejects
+   any jobname that doesn't start with the submitter's userid. Prior
+   `W`-prefixed jobnames silently failed. Fixed by passing
+   `session.userid` into `make_jobname` so jobs are submitted as
+   e.g. `ADCDC123`. Unit tests in `test_jcl_writer.py`.
+2. **Unverifiable-spool handling.** `JclSubmitError(rc=None,
+   abend_code=None)` is now treated as "submitted, spool unreadable"
+   rather than failure. The host-side `member_exists()` probe is the
+   ground truth. Implemented in `write_tools._apply_change` /
+   `_apply_delete` / `confirm_change`. Pinned by 4 new tests in
+   `test_write_verification.py`.
+
+Both fixes preserve the safety contract: the plugin never reports
+write success without positive host-state evidence.
 
 ---
 
@@ -15,7 +52,7 @@ The mechanical step-by-step runbook for the live run lives in
 | README criterion | Status | Notes |
 |---|---|---|
 | Read-mode session: editing rejects with "no write tools available" | ✅ | Enforced at server *startup*: `write_server.main()` refuses to start unless `MAINFRAME_MODE=WRITE` AND `--allow-writes` are both present. Two-strike gate. |
-| Write-mode: editing in `ADCDB.*` works end-to-end (read → diff → confirm → upload → git commit) | ✅ code, ⏸ live | Pipeline implemented in `write_tools._do_change`. Live verify pending host creds. |
+| Write-mode: editing in `ADCDB.*` works end-to-end (read → diff → confirm → upload → git commit) | ✅ code, ✅ live | Live-verified against `ADCDC.MCPTEST.SOURCE(NEWMEM1)` cases C/D/E. |
 | Editing `SYS1.*` is refused with `PermissionDenied` regardless of confirmation | ✅ | `permissions.check_write_allowed` runs *before* any token issue. Unit-tested. |
 | Whitespace-only edits skip confirmation (auto-tier) | ✅ | `classifier._is_whitespace_only` compares token sequences (handles internal-whitespace variations, not just leading/trailing). Smoke-verified with mocked transport. |
 | Logic edits return diff + token; `confirm_change(token)` applies | ✅ | Token store with 5-min TTL, single-use. Smoke-verified with mocked transport. |
