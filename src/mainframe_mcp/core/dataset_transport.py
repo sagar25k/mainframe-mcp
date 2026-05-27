@@ -108,3 +108,24 @@ class DatasetDispatcher:
                 "dataset.transport=ispf is read-only; switch to 'jcl' or 'ftp' to delete"
             )
         self._active.delete_member(pds_member)  # type: ignore[union-attr]
+
+    def member_exists(self, pds_member: str) -> bool:
+        """Quick post-write verification: True iff the named member is
+        listed in the PDS right now. Used by write_tools to confirm the
+        host-side state matches the requested change before declaring
+        success.
+        """
+        from .ftp_client import DatasetNotFound
+
+        try:
+            ds, sep, member = pds_member.partition("(")
+            if not sep or not member.endswith(")"):
+                # Not a member spec — treat as dataset existence check.
+                names = self.list_datasets(pds_member)
+                return any(n.upper() == pds_member.strip().upper() for n in names)
+            ds = ds.strip().strip("'")
+            mem = member[:-1].strip().upper()
+            members = self.list_members(ds)
+        except DatasetNotFound:
+            return False
+        return any(m.upper() == mem for m in members)

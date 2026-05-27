@@ -67,6 +67,88 @@ def test_at_logon_banner_rejects_unrelated():
     assert MainframeSession._at_logon_banner("ISPF primary option menu") is False
 
 
+def test_at_logon_banner_recognises_adcd_welcome_logon_instruction():
+    """ADCD VTAM post-LOGOFF screen shows 'Enter "LOGON" followed by ...'."""
+    screen = '===> Enter "LOGON" followed by the TSO userid.'
+    assert MainframeSession._at_logon_banner(screen.upper()) is True
+
+
+def test_at_logon_banner_recognises_adcd_application_developer_banner():
+    screen = "Application Developer System\n===> Enter LOGON ..."
+    assert MainframeSession._at_logon_banner(screen.upper()) is True
+
+
+def test_at_logon_banner_recognises_ikj56450i_logoff_complete():
+    screen = " IKJ56450I LOGOFF SUCCESSFUL"
+    assert MainframeSession._at_logon_banner(screen) is True
+
+
+def test_scrub_clears_reenter_prompt():
+    """Pre-flight scrub should send PA1 when REENTER prompt is on screen."""
+    from unittest.mock import MagicMock
+    from mainframe_mcp.config import Config
+
+    sess = MainframeSession(Config())
+    client = MagicMock()
+    screens = iter([
+        " IKJ56718A REENTER THIS OPERAND+ -\n",
+        " READY\n",
+        " READY\n",
+        " READY\n",
+    ])
+    client.getScreen.side_effect = lambda: next(screens)
+    sess._client = client
+    sess._scrub_stale_prompts()
+    client.sendPA.assert_called_with(1)
+
+
+def test_scrub_clears_sysout_class_prompt():
+    from unittest.mock import MagicMock
+    from mainframe_mcp.config import Config
+
+    sess = MainframeSession(Config())
+    client = MagicMock()
+    screens = iter([
+        " IKJ56700A ENTER A SYSTEM OUTPUT CLASS -\n",
+        " READY\n",
+        " READY\n",
+    ])
+    client.getScreen.side_effect = lambda: next(screens)
+    sess._client = client
+    sess._scrub_stale_prompts()
+    client.sendPA.assert_called_with(1)
+
+
+def test_scrub_noop_on_clean_session():
+    from unittest.mock import MagicMock
+    from mainframe_mcp.config import Config
+
+    sess = MainframeSession(Config())
+    client = MagicMock()
+    client.getScreen.return_value = " READY\n"
+    sess._client = client
+    sess._scrub_stale_prompts()
+    client.sendPA.assert_not_called()
+    client.clearScreen.assert_not_called()
+
+
+def test_scrub_clears_hercules_banner_with_clear():
+    from unittest.mock import MagicMock
+    from mainframe_mcp.config import Config
+
+    sess = MainframeSession(Config())
+    client = MagicMock()
+    screens = iter([
+        " Hercules Version : 4.9\n",
+        " Logon ===>\n",
+        " Logon ===>\n",
+    ])
+    client.getScreen.side_effect = lambda: next(screens)
+    sess._client = client
+    sess._scrub_stale_prompts()
+    client.clearScreen.assert_called()
+
+
 def test_dispose_field_col_arrow_marker():
     line = "  Process Option . . . . L  1. Print"
     after = line.index("Process Option") + len("Process Option")

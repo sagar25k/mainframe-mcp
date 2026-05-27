@@ -107,6 +107,8 @@ def test_delete_member_two_call_flow_no_dead_reissue(rt):
     from mainframe_mcp.tools import write_tools
 
     rt.datasets.delete_member = MagicMock(return_value=None)
+    # Post-submit verification: member must be ABSENT after delete.
+    rt.datasets.member_exists = MagicMock(return_value=False)
 
     out1 = write_tools.delete_member("ADCDB.X(Y)", confirm_token="none")
     assert out1.startswith("CONFIRM:")
@@ -128,6 +130,7 @@ def test_confirm_change_routes_delete_op_to_apply_delete(rt):
     from mainframe_mcp.tools import write_tools
 
     rt.datasets.delete_member = MagicMock(return_value=None)
+    rt.datasets.member_exists = MagicMock(return_value=False)
 
     out1 = write_tools.delete_member("ADCDB.X(Y)", confirm_token="none")
     import re

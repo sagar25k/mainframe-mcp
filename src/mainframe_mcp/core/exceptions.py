@@ -32,3 +32,34 @@ class RateLimitExceeded(MainframeError):
 
 class AbendLockout(MainframeError):
     """Recent abend detected; auto-refuse N calls."""
+
+
+class WriteVerificationFailed(MainframeError):
+    """A write tool submitted a job but post-submit read-back proved the
+    host-side state didn't change as intended.
+
+    Causes:
+      * IEBGENER / IEBUPDTE returned RC>=8 but JES purged the spool
+        before we could parse the RC.
+      * RACF denied UPDATE/ALTER on the target dataset; the job ran
+        but did nothing.
+      * JCL error materialised after spool retrieval.
+      * Sequential vs partitioned mismatch.
+
+    Whenever a write tool catches this it MUST roll back any local git
+    commit made for the change and return an ERROR: response so the
+    audit log captures the false-positive prevention.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        target: str | None = None,
+        jobid: str | None = None,
+        spool_tail: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.target = target
+        self.jobid = jobid
+        self.spool_tail = spool_tail

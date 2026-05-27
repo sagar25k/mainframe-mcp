@@ -150,8 +150,26 @@ class GitHelper:
         return _unified_diff(baseline, proposed_content, label=f"{dataset}({member})" if member else dataset)
 
     def head_sha(self) -> str:
+        # Workspace may not exist on the very first call of a session.
+        # Initialise it lazily so callers can use head_sha as a safe anchor
+        # without pre-checking.
+        if not self.workspace.is_dir() or not (self.workspace / ".git").exists():
+            try:
+                self.init_if_needed()
+            except Exception:
+                return ""
         out = self._run(["rev-parse", "HEAD"], cwd=self.workspace, check=False)
         return out.stdout.strip()
+
+    def reset_hard_to(self, sha: str) -> None:
+        """git reset --hard <sha>. Used by write tools to roll back a
+        commit that turned out to represent a write that didn't land on
+        the host (see WriteVerificationFailed). Caller is responsible for
+        capturing the pre-write HEAD sha before the commit.
+        """
+        if not sha:
+            return
+        self._run(["reset", "--hard", sha], cwd=self.workspace)
 
     # ── helpers ─────────────────────────────────────────────────────────
     def _has_changes(self) -> bool:

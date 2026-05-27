@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..core.exceptions import PermissionDenied
+from ..core.exceptions import PermissionDenied, WriteVerificationFailed
 from ..core.ftp_client import DatasetNotFound
 from ..core.jcl_writer import ContentNotEncodable, JclSubmitError
 from ..runtime import get_runtime, tool_wrapper
@@ -152,6 +152,8 @@ def confirm_change(token: str) -> str:
 
     target = pending.target
     new_content = payload["new_content"]
+    pre_commit_sha = rt.git.head_sha()
+
     try:
         rt.datasets.put_member(target, new_content)
     except DatasetNotFound:
@@ -168,6 +170,28 @@ def confirm_change(token: str) -> str:
     ds, mem = _split_pds_member(target)
     rt.git.write_file(ds, mem, new_content)
     sha = rt.git.commit_change(ds, mem, pending.description)
+
+    try:
+        verified = rt.datasets.member_exists(target)
+    except Exception as e:
+        verified = False
+        verify_detail = f"verification probe raised: {e}"
+    else:
+        verify_detail = "member not visible in PDS after submit"
+
+    if not verified:
+        try:
+            rt.git.reset_hard_to(pre_commit_sha)
+        except Exception as e:  # pragma: no cover
+            return (
+                f"ERROR: WriteVerificationFailed for {target}: {verify_detail}; "
+                f"AND git rollback failed: {e}."
+            )
+        return (
+            f"ERROR: WriteVerificationFailed for {target}: {verify_detail}. "
+            f"Local git commit rolled back to {pre_commit_sha[:12]}."
+        )
+
     return (
         f"OK: applied change to {target}\n"
         f"git commit: {sha[:12]}\n"
@@ -315,6 +339,12 @@ def _do_change(
 
 def _apply_change(*, target: str, description: str, new_content: str, tier_label: str) -> str:
     rt = get_runtime()
+
+    # Capture pre-commit HEAD so we can roll back if the post-submit
+    # verification fails. This sha is the safety anchor for the
+    # WriteVerificationFailed rollback below.
+    pre_commit_sha = rt.git.head_sha()
+
     try:
         rt.datasets.put_member(target, new_content)
     except DatasetNotFound:
@@ -334,6 +364,35 @@ def _apply_change(*, target: str, description: str, new_content: str, tier_label
     ds, mem = _split_pds_member(target)
     rt.git.write_file(ds, mem, new_content)
     sha = rt.git.commit_change(ds, mem, description)
+
+    # Post-submit verification — confirm the member actually exists on
+    # the host. Without this, a JES-side failure (purged spool, RACF
+    # denial, JCL error) would let the tool falsely report success.
+    try:
+        verified = rt.datasets.member_exists(target)
+    except Exception as e:
+        verified = False
+        verify_detail = f"verification probe raised: {e}"
+    else:
+        verify_detail = "member not visible in PDS after submit"
+
+    if not verified:
+        # Roll back the just-made commit. snapshot_before_write commit
+        # (if any) stays so the audit trail still has the baseline.
+        try:
+            rt.git.reset_hard_to(pre_commit_sha)
+        except Exception as e:  # pragma: no cover
+            return (
+                f"ERROR: WriteVerificationFailed for {target}: {verify_detail}; "
+                f"AND git rollback failed: {e}. Workspace may be out of sync — "
+                f"inspect manually."
+            )
+        return (
+            f"ERROR: WriteVerificationFailed for {target}: {verify_detail}. "
+            f"Local git commit rolled back to {pre_commit_sha[:12]}. "
+            f"Investigate JES2 spool / RACF authority / JCL syntax before retrying."
+        )
+
     return (
         f"OK: {tier_label} applied to {target}\n"
         f"git commit: {sha[:12]}\n"
@@ -344,6 +403,8 @@ def _apply_change(*, target: str, description: str, new_content: str, tier_label
 def _apply_delete(target: str, description: str) -> str:
     """Shared apply path for member deletes (direct-token and confirm_change)."""
     rt = get_runtime()
+    pre_commit_sha = rt.git.head_sha()
+
     try:
         rt.datasets.delete_member(target)
     except DatasetNotFound:
@@ -366,6 +427,30 @@ def _apply_delete(target: str, description: str) -> str:
             rt.git.commit_change(ds, mem, f"delete {target}: {description}")
     except Exception:  # pragma: no cover
         pass
+
+    # Post-submit verification — member must be ABSENT from the PDS.
+    try:
+        still_present = rt.datasets.member_exists(target)
+    except Exception as e:
+        still_present = True
+        verify_detail = f"verification probe raised: {e}"
+    else:
+        verify_detail = "member still listed in PDS after delete submit"
+
+    if still_present:
+        try:
+            rt.git.reset_hard_to(pre_commit_sha)
+        except Exception as e:  # pragma: no cover
+            return (
+                f"ERROR: WriteVerificationFailed for delete {target}: {verify_detail}; "
+                f"AND git rollback failed: {e}. Workspace may be out of sync."
+            )
+        return (
+            f"ERROR: WriteVerificationFailed for delete {target}: {verify_detail}. "
+            f"Local git commit rolled back to {pre_commit_sha[:12]}. "
+            f"Investigate JES2 spool / RACF authority before retrying."
+        )
+
     return f"OK: deleted {target}"
 
 

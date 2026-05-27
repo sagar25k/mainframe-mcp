@@ -560,8 +560,16 @@ class IspfDatasetAdapter:
                 rc=result.rc,
             )
         if result.rc is None:
+            # No RC parse is a verification failure, not a success. The
+            # job got a JES id but we have no positive evidence the
+            # actual work happened. Callers up the stack do a read-back
+            # check (write_tools._apply_change) which converts this into
+            # a WriteVerificationFailed when the host-side state
+            # didn't change. We surface the spool tail so the audit log
+            # has something to inspect.
             raise JclSubmitError(
-                f"{op}: job {jobid} status={status} but no return code found in spool.\n"
+                f"{op}: job {jobid} status={status} but no return code found in spool. "
+                f"Spool likely purged before retrieval — write outcome unverifiable from JES.\n"
                 f"{result.text[:2000]}",
                 rc=None,
             )

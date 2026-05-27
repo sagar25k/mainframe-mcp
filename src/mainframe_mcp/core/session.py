@@ -78,9 +78,60 @@ class MainframeSession:
                 self._client.waitForField()
             except Exception:
                 pass
+            # Pre-flight: scrub leftover prompts from a prior session's
+            # dirty exit so the next login() lands on a clean welcome.
+            self._scrub_stale_prompts()
             return (
                 f"connected {self._cfg.mainframe.host}:{self._cfg.mainframe.port}"
             )
+
+    def _scrub_stale_prompts(self) -> None:
+        """Auto-recover the freshly-connected session from stuck prompts
+        left by a previous dirty exit.
+
+        Recognised states and the recovery action:
+          * IKJ56718A / IKJ56703A REENTER THIS OPERAND   → PA1 (abort partial cmd)
+          * IKJ56700A ENTER A SYSTEM OUTPUT CLASS        → PA1 (abort PRINTDS prompt)
+          * Hercules version banner / "INPUT NOT RECOGNIZED" → CLEAR
+          * Any panel where READY is visible             → no action
+
+        Bounded to 4 iterations; the scrub gives up silently if it
+        can't make progress — login() / disconnect() have their own
+        deeper recovery paths.
+        """
+        client = self._client
+        if client is None:
+            return
+        for _ in range(4):
+            try:
+                client.waitForField()
+            except Exception:
+                pass
+            screen = client.getScreen() or ""
+            upper = screen.upper()
+            if (
+                "IKJ56718A" in upper
+                or "IKJ56703A" in upper
+                or "IKJ56700A" in upper
+                or "IKJ56702I" in upper
+                or "REENTER THIS OPERAND" in upper
+                or "ENTER A SYSTEM OUTPUT CLASS" in upper
+            ):
+                try:
+                    client.sendPA(1)
+                except Exception:
+                    pass
+                time.sleep(0.3)
+                continue
+            if "HERCULES VERSION" in upper or "INPUT NOT RECOGNIZED" in upper:
+                try:
+                    client.clearScreen()
+                except Exception:
+                    pass
+                time.sleep(0.3)
+                continue
+            # No stuck-prompt markers found — done.
+            return
 
     def disconnect(self) -> str:
         """Drive the session to a clean LOGOFF before tearing down the socket.
@@ -231,6 +282,16 @@ class MainframeSession:
             return True
         # TK5 banner sometimes returns to the welcome graphic with "TK5".
         if "MVS 3.8J" in upper and "LOGON" in upper:
+            return True
+        # ADCD post-LOGOFF returns to the VTAM welcome screen showing the
+        # explicit LOGON instruction. Either of these markers means the
+        # session is fully released.
+        if 'ENTER "LOGON"' in upper or "ENTER 'LOGON'" in upper:
+            return True
+        if "APPLICATION DEVELOPER SYSTEM" in upper and "LOGON" in upper:
+            return True
+        # TSO/E LOGOFF complete message.
+        if "IKJ56450I" in upper:
             return True
         return False
 

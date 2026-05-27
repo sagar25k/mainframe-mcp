@@ -358,55 +358,80 @@ class JclWriter:
         return out
 
     def submit_jcl(self, jcl_text: str) -> str:
-        """Return the JES job ID (e.g. ``JOB01234``) after successful submit."""
+        """Return the JES job ID (e.g. ``JOB01234``) after successful submit.
+
+        Uses ``SUBMIT *`` (no ``END()`` clause) — ADCD z/OS 1.10 TSO/E rejects
+        multi-character ``END()`` tokens with
+        ``IKJ56702I INVALID END CHARACTER(S), <token>``. The default
+        ``/*`` terminator card flushes the JCL stream to JES. The plugin
+        appends ``/*`` itself so callers don't have to.
+
+        Verified live against ADCD via scripts/phase3_submit_probe.py.
+        """
         self._ensure_at_ready()
         client = self._session._client
         assert client is not None
 
-        client.sendText(f"SUBMIT * END({self.SUBMIT_END_TOKEN})")
+        client.sendText("SUBMIT *")
         client.sendEnter()
-        time.sleep(0.5)
+        time.sleep(0.6)
         try:
             client.waitForField()
         except Exception:
             pass
 
+        # Confirm we reached the inline-input prompt (IKJ56274A).
+        screen = client.getScreen() or ""
+        if "IKJ56274A" not in screen.upper() and "JOB STREAM" not in screen.upper():
+            # Some setups skip the explicit prompt — proceed regardless,
+            # but log the unusual state via the spool-rejection path below
+            # if the submit later errors out.
+            pass
+
         for line in jcl_text.splitlines():
-            # SUBMIT * accepts each line of input via the normal field-fill +
-            # ENTER cycle. Pace the keystrokes so the host keeps up.
             client.sendText(line)
             client.sendEnter()
-            time.sleep(0.12)
+            time.sleep(0.15)
             try:
                 client.waitForField()
             except Exception:
                 pass
 
-        # Terminator line ends the inline input mode and triggers submit.
-        client.sendText(self.SUBMIT_END_TOKEN)
+        # JCL stream terminator. /* is the standard JES end-of-job card.
+        client.sendText("/*")
         client.sendEnter()
-        time.sleep(0.7)
+        time.sleep(1.0)
         try:
             client.waitForField()
         except Exception:
             pass
 
-        for _ in range(8):
+        # JOB SUBMITTED message can arrive slowly; poll longer than the
+        # legacy END(token) path because we don't have a clean ack signal.
+        last_screen = ""
+        for _ in range(15):
             screen = client.getScreen() or ""
+            last_screen = screen
             m = _JOBID_RE.search(screen)
             if m:
                 return m.group(2)
             upper = screen.upper()
-            if "JCL ERROR" in upper or "INVALID" in upper and "JCL" in upper:
+            if "JCL ERROR" in upper:
                 raise JclSubmitError(f"JCL rejected on submit:\n{screen}")
+            if (
+                "IKJ56702I" in upper
+                or "IKJ56718A" in upper
+                or "IKJ79200I" in upper  # SUBMIT TERMINATED DUE TO ATTENTION
+            ):
+                raise JclSubmitError(f"SUBMIT * rejected by TSO:\n{screen}")
             client.sendEnter()
-            time.sleep(0.3)
+            time.sleep(0.4)
             try:
                 client.waitForField()
             except Exception:
                 pass
         raise JclSubmitError(
-            f"SUBMIT did not return a job id; last screen:\n{screen}"
+            f"SUBMIT did not return a job id; last screen:\n{last_screen}"
         )
 
     # ── status ─────────────────────────────────────────────────────────
