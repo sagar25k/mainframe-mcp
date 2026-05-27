@@ -71,17 +71,18 @@ def check_read_mode_gate() -> bool:
 
 
 def bootstrap_test_pds(rt) -> bool:
-    """Ensure ADCDC.MCPTEST.SOURCE exists; allocate via IEFBR14 if not."""
-    try:
-        info = rt.datasets.list_datasets("ADCDC.MCPTEST.SOURCE")
-    except Exception as e:
-        print(f"  list_datasets probe failed: {e}")
-        return False
-    if "ADCDC.MCPTEST.SOURCE" in info:
+    """Ensure ADCDC.MCPTEST.SOURCE exists; allocate via IEFBR14 if not.
+
+    Uses get_dataset_info (not substring-match on list_datasets) to avoid
+    the false-positive when list_datasets returns 'no datasets match
+    <name>' — that error string contains <name> as a substring.
+    """
+    info = dataset_tools.get_dataset_info("ADCDC.MCPTEST.SOURCE")
+    if not info.startswith("ERROR"):
         print("  PDS already exists; skipping allocation.")
         return True
 
-    jobname = make_jobname()
+    jobname = make_jobname(userid=rt.session.userid)  # ADCDC-prefixed
     jcl = "\n".join(
         [
             f"//{jobname} JOB MSGCLASS=H",
@@ -102,15 +103,22 @@ def bootstrap_test_pds(rt) -> bool:
     result = writer.fetch_output(jobid)
     writer.purge_output(jobid)
     print(f"  rc={result.rc}  abend={result.abend}")
-    if result.rc != 0 or result.abend:
+    if result.abend or (result.rc is not None and result.rc != 0):
         print(f"  spool tail:\n{result.text[-1000:]}")
         return False
+    # Post-submit verification: did the PDS actually appear?
+    info = dataset_tools.get_dataset_info("ADCDC.MCPTEST.SOURCE")
+    if info.startswith("ERROR"):
+        print(f"  POST-SUBMIT VERIFY FAIL: {info[:200]}")
+        print(f"  spool tail:\n{result.text[-800:]}")
+        return False
+    print(f"  POST-SUBMIT VERIFY OK: PDS now exists.")
     return True
 
 
 def cleanup_test_pds(rt) -> None:
     """Delete the test PDS after the sweep so re-runs start clean."""
-    jobname = make_jobname()
+    jobname = make_jobname(userid=rt.session.userid)
     jcl = "\n".join(
         [
             f"//{jobname} JOB MSGCLASS=H",

@@ -154,6 +154,7 @@ def confirm_change(token: str) -> str:
     new_content = payload["new_content"]
     pre_commit_sha = rt.git.head_sha()
 
+    unverifiable_detail: str | None = None
     try:
         rt.datasets.put_member(target, new_content)
     except DatasetNotFound:
@@ -165,7 +166,11 @@ def confirm_change(token: str) -> str:
     except JclSubmitError as e:
         if e.abend_code:
             rt.abend_state.trip(e.abend_code)
-        return f"ERROR: {e}"
+            return f"ERROR: {e}"
+        if e.rc is None:
+            unverifiable_detail = str(e)
+        else:
+            return f"ERROR: {e}"
 
     ds, mem = _split_pds_member(target)
     rt.git.write_file(ds, mem, new_content)
@@ -187,15 +192,21 @@ def confirm_change(token: str) -> str:
                 f"ERROR: WriteVerificationFailed for {target}: {verify_detail}; "
                 f"AND git rollback failed: {e}."
             )
+        suffix = ""
+        if unverifiable_detail:
+            suffix = f"\nJES detail: {unverifiable_detail[:400]}"
         return (
             f"ERROR: WriteVerificationFailed for {target}: {verify_detail}. "
-            f"Local git commit rolled back to {pre_commit_sha[:12]}."
+            f"Local git commit rolled back to {pre_commit_sha[:12]}.{suffix}"
         )
 
+    note = ""
+    if unverifiable_detail:
+        note = "\nnote: JES spool was unreadable; success confirmed by read-back probe."
     return (
         f"OK: applied change to {target}\n"
         f"git commit: {sha[:12]}\n"
-        f"description: {pending.description}"
+        f"description: {pending.description}{note}"
     )
 
 
@@ -345,6 +356,7 @@ def _apply_change(*, target: str, description: str, new_content: str, tier_label
     # WriteVerificationFailed rollback below.
     pre_commit_sha = rt.git.head_sha()
 
+    unverifiable_detail: str | None = None
     try:
         rt.datasets.put_member(target, new_content)
     except DatasetNotFound:
@@ -359,7 +371,14 @@ def _apply_change(*, target: str, description: str, new_content: str, tier_label
             # detection — protects the next N tool calls from acting on a host
             # in a bad state.
             rt.abend_state.trip(e.abend_code)
-        return f"ERROR: {e}"
+            return f"ERROR: {e}"
+        if e.rc is None:
+            # JES spool was unreadable (purged before fetch, or no RC parsed).
+            # Don't conclude failure from JES alone — fall through to the
+            # read-back verify. member_exists is ground truth.
+            unverifiable_detail = str(e)
+        else:
+            return f"ERROR: {e}"
 
     ds, mem = _split_pds_member(target)
     rt.git.write_file(ds, mem, new_content)
@@ -387,16 +406,23 @@ def _apply_change(*, target: str, description: str, new_content: str, tier_label
                 f"AND git rollback failed: {e}. Workspace may be out of sync — "
                 f"inspect manually."
             )
+        suffix = ""
+        if unverifiable_detail:
+            suffix = f"\nJES detail: {unverifiable_detail[:400]}"
         return (
             f"ERROR: WriteVerificationFailed for {target}: {verify_detail}. "
             f"Local git commit rolled back to {pre_commit_sha[:12]}. "
             f"Investigate JES2 spool / RACF authority / JCL syntax before retrying."
+            f"{suffix}"
         )
 
+    note = ""
+    if unverifiable_detail:
+        note = "\nnote: JES spool was unreadable; success confirmed by read-back probe."
     return (
         f"OK: {tier_label} applied to {target}\n"
         f"git commit: {sha[:12]}\n"
-        f"description: {description}"
+        f"description: {description}{note}"
     )
 
 
@@ -405,6 +431,7 @@ def _apply_delete(target: str, description: str) -> str:
     rt = get_runtime()
     pre_commit_sha = rt.git.head_sha()
 
+    unverifiable_detail: str | None = None
     try:
         rt.datasets.delete_member(target)
     except DatasetNotFound:
@@ -414,7 +441,11 @@ def _apply_delete(target: str, description: str) -> str:
     except JclSubmitError as e:
         if e.abend_code:
             rt.abend_state.trip(e.abend_code)
-        return f"ERROR: {e}"
+            return f"ERROR: {e}"
+        if e.rc is None:
+            unverifiable_detail = str(e)
+        else:
+            return f"ERROR: {e}"
 
     # Maintain the workspace mirror so git reflects host state.
     from ..core.git_helper import safe_member_path
@@ -445,13 +476,19 @@ def _apply_delete(target: str, description: str) -> str:
                 f"ERROR: WriteVerificationFailed for delete {target}: {verify_detail}; "
                 f"AND git rollback failed: {e}. Workspace may be out of sync."
             )
+        suffix = ""
+        if unverifiable_detail:
+            suffix = f"\nJES detail: {unverifiable_detail[:400]}"
         return (
             f"ERROR: WriteVerificationFailed for delete {target}: {verify_detail}. "
             f"Local git commit rolled back to {pre_commit_sha[:12]}. "
-            f"Investigate JES2 spool / RACF authority before retrying."
+            f"Investigate JES2 spool / RACF authority before retrying.{suffix}"
         )
 
-    return f"OK: deleted {target}"
+    note = ""
+    if unverifiable_detail:
+        note = "\nnote: JES spool was unreadable; absence confirmed by read-back probe."
+    return f"OK: deleted {target}{note}"
 
 
 def _write_suggest_proposal(target: str, description: str, diff: str) -> str:

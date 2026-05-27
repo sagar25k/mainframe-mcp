@@ -519,7 +519,7 @@ class IspfDatasetAdapter:
         ds, member = self._split_pds_member(pds_member)
         if not member:
             raise ValueError("put_member requires PDS.NAME(MEMBER)")
-        jobname = make_jobname()
+        jobname = make_jobname(userid=self._session.userid)
         jcl = build_iebgener_jcl(jobname, ds, member, content)
         self._submit_and_verify(jcl, op=f"IEBGENER write {pds_member}")
 
@@ -528,7 +528,7 @@ class IspfDatasetAdapter:
         ds, member = self._split_pds_member(pds_member)
         if not member:
             raise ValueError("delete_member requires PDS.NAME(MEMBER)")
-        jobname = make_jobname()
+        jobname = make_jobname(userid=self._session.userid)
         jcl = build_iebupdte_delete_jcl(jobname, ds, member)
         self._submit_and_verify(jcl, op=f"IEBUPDTE delete {pds_member}")
 

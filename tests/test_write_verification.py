@@ -165,6 +165,95 @@ def test_delete_member_commits_when_member_absent_after_submit(rt):
     assert apply_out.startswith("OK: deleted ADCDA.X(Y)")
 
 
+# ── JES-unverifiable path (spool purged) ─────────────────────────────────
+#
+# When the spool can't be read (RC=None, no abend), put_member raises
+# JclSubmitError with both abend_code and rc set to None. The write tool
+# must NOT immediately return ERROR — instead fall through to the
+# read-back probe. The probe is then the ground truth.
+
+
+def test_apply_change_succeeds_when_spool_unreadable_but_member_present(rt):
+    from mainframe_mcp.core.jcl_writer import JclSubmitError
+    from mainframe_mcp.tools import write_tools
+
+    rt.datasets.put_member.side_effect = JclSubmitError(
+        "spool purged: status=NOT FOUND no rc",
+        abend_code=None,
+        rc=None,
+    )
+    rt.datasets.member_exists.return_value = True  # ground truth: write landed
+
+    out = write_tools.edit_member("ADCDA.X(Y)", "new\n", "edit")
+    token = _token_from(out)
+    apply_out = write_tools.confirm_change(token)
+
+    assert apply_out.startswith("OK: applied")
+    assert "JES spool was unreadable" in apply_out
+    assert "read-back probe" in apply_out
+
+
+def test_apply_change_fails_when_spool_unreadable_and_member_absent(rt):
+    from mainframe_mcp.core.jcl_writer import JclSubmitError
+    from mainframe_mcp.tools import write_tools
+
+    rt.datasets.put_member.side_effect = JclSubmitError(
+        "spool purged: status=NOT FOUND no rc",
+        abend_code=None,
+        rc=None,
+    )
+    rt.datasets.member_exists.return_value = False  # ground truth: write missing
+
+    out = write_tools.edit_member("ADCDA.X(Y)", "new\n", "edit")
+    token = _token_from(out)
+    sha_after_snapshot = rt.git.head_sha()
+    apply_out = write_tools.confirm_change(token)
+
+    assert apply_out.startswith("ERROR: WriteVerificationFailed")
+    assert "JES detail" in apply_out  # the original purge message is preserved
+    assert rt.git.head_sha() == sha_after_snapshot
+
+
+def test_apply_change_returns_error_when_jcl_rc_nonzero(rt):
+    """RC!=0 from spool: definitive JES failure — short-circuit, no verify."""
+    from mainframe_mcp.core.jcl_writer import JclSubmitError
+    from mainframe_mcp.tools import write_tools
+
+    rt.datasets.put_member.side_effect = JclSubmitError(
+        "RC=8 IEBGENER",
+        abend_code=None,
+        rc=8,
+    )
+
+    out = write_tools.edit_member("ADCDA.X(Y)", "new\n", "edit")
+    token = _token_from(out)
+    apply_out = write_tools.confirm_change(token)
+
+    assert apply_out.startswith("ERROR:")
+    assert "RC=8" in apply_out
+    # read-back probe should NOT have been called — JES result was definitive.
+    rt.datasets.member_exists.assert_not_called()
+
+
+def test_apply_change_returns_error_on_abend_without_verify_call(rt):
+    from mainframe_mcp.core.jcl_writer import JclSubmitError
+    from mainframe_mcp.tools import write_tools
+
+    rt.datasets.put_member.side_effect = JclSubmitError(
+        "ABEND S0C7",
+        abend_code="S0C7",
+        rc=4095,
+    )
+
+    out = write_tools.edit_member("ADCDA.X(Y)", "new\n", "edit")
+    token = _token_from(out)
+    apply_out = write_tools.confirm_change(token)
+
+    assert apply_out.startswith("ERROR:")
+    assert "S0C7" in apply_out
+    rt.datasets.member_exists.assert_not_called()
+
+
 # ── git rollback primitive ────────────────────────────────────────────────
 
 

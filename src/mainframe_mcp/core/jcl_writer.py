@@ -146,11 +146,20 @@ def select_dlm(content: str) -> str:
     )
 
 
-def make_jobname() -> str:
-    """``W`` + 7 hex chars (low bits of a nanosecond counter) = 8 chars total.
+def make_jobname(userid: str | None = None) -> str:
+    """Generate an 8-char JES jobname.
 
-    Distinct enough that rapid back-to-back writes don't share a name. The
-    process-wide counter ensures uniqueness even within a single nanosecond.
+    Many z/OS sites enforce ``jobname must start with userid`` via a JES2
+    submit exit. ADCD z/OS 1.10 does — non-conforming submissions are
+    rejected with ``IKJ56328I JOB ... REJECTED - JOBNAME MUST BE YOUR
+    USERID OR MUST START WITH YOUR USERID``. The job id is still
+    assigned, but JES2 purges the job immediately so no work runs.
+
+    When ``userid`` is given, the prefix is the userid (truncated to fit
+    in the 8-char jobname slot) and the suffix is hex from a perf-counter
+    so rapid back-to-back jobs stay unique. When ``userid`` is None or
+    empty, fall back to the legacy ``W<7hex>`` shape — useful for tests
+    and for hosts without the prefix-enforcement exit.
     """
     global _JOBNAME_COUNTER
     with _JOBNAME_LOCK:
@@ -158,6 +167,14 @@ def make_jobname() -> str:
         seq = _JOBNAME_COUNTER
     ns = time.perf_counter_ns() & 0xFFFF
     bits = ((ns << 12) | seq) & 0xFFFFFFF
+
+    if userid and userid.strip():
+        prefix = userid.strip().upper()[:7]  # leave at least 1 char for suffix
+        suffix_chars = 8 - len(prefix)
+        mask = (1 << (suffix_chars * 4)) - 1
+        fmt = f"{{:0{suffix_chars}X}}"
+        return f"{prefix}{fmt.format(bits & mask)}"
+
     return f"W{bits:07X}"
 
 

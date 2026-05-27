@@ -33,6 +33,45 @@ def test_make_jobname_uniqueness():
     assert len(names) >= 2
 
 
+def test_make_jobname_userid_prefix_short():
+    """Short userid → full userid prefix + remaining hex chars."""
+    name = make_jobname(userid="ADCDC")
+    assert len(name) == 8
+    assert name.startswith("ADCDC")
+    assert re.fullmatch(r"ADCDC[0-9A-F]{3}", name) is not None
+
+
+def test_make_jobname_userid_prefix_7_chars():
+    name = make_jobname(userid="ABCDEFG")
+    assert len(name) == 8
+    assert name.startswith("ABCDEFG")
+    assert re.fullmatch(r"ABCDEFG[0-9A-F]", name) is not None
+
+
+def test_make_jobname_userid_truncated_when_8_chars():
+    """Userid >= 8 chars: truncate to leave 1 hex char for uniqueness."""
+    name = make_jobname(userid="ABCDEFGH")
+    assert len(name) == 8
+    assert name.startswith("ABCDEFG")  # truncated to 7
+    assert re.fullmatch(r"ABCDEFG[0-9A-F]", name) is not None
+
+
+def test_make_jobname_lowercases_uppercased():
+    name = make_jobname(userid="adcdc")
+    assert name.startswith("ADCDC")
+
+
+def test_make_jobname_userid_blank_falls_back_to_w_prefix():
+    assert make_jobname(userid="").startswith("W")
+    assert make_jobname(userid="   ").startswith("W")
+    assert make_jobname(userid=None).startswith("W")
+
+
+def test_make_jobname_userid_uniqueness():
+    names = {make_jobname(userid="ADCDC") for _ in range(10)}
+    assert len(names) >= 2
+
+
 # ── IEBGENER JCL builder ───────────────────────────────────────────────────
 
 
