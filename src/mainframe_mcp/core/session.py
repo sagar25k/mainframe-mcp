@@ -181,6 +181,11 @@ class MainframeSession:
         self._set_phase_state("initial-screen")
         self._wait_initial_field(deadline)
 
+        # Hercules IPL banner → one disconnect+reconnect to reach the real
+        # ADCD logon screen (confirmed-correct recovery). No-op on a normal
+        # ADCD welcome.
+        self._dismiss_hercules_banner(deadline)
+
         # Pre-flight: scrub leftover prompts from a prior session's dirty
         # exit so the next login() lands on a clean welcome. Bounded by both
         # the cycle cap and the establish deadline.
@@ -188,6 +193,65 @@ class MainframeSession:
 
         self._set_phase_state("establish-complete")
         return f"connected {self._cfg.mainframe.host}:{self._cfg.mainframe.port}"
+
+    @staticmethod
+    def _is_hercules_banner(screen: str) -> bool:
+        """True if the screen is the Hercules emulator IPL/console banner
+        rather than a mainframe logon screen. Signature text from the
+        Hercules console splash."""
+        u = (screen or "").upper()
+        if "MY PC THINKS IT'S A MAINFRAME" in u:
+            return True
+        if "ROGER BOWLER" in u:
+            return True
+        if "ESA/390" in u and "Z/ARCHITECTURE" in u:
+            return True
+        if "HERCULES" in u and ("S/370" in u or "EMULATOR" in u or "VERSION" in u):
+            return True
+        return False
+
+    def _reconnect_once(self) -> None:
+        """Tear down the current connection (bounded) and open a fresh one.
+        Used to drive past the Hercules IPL banner. Raises SessionError if
+        the new TCP connect fails."""
+        old = self._client
+        if old is not None:
+            self._close_client(old)
+        self._client = self._build_client()
+        if not bool(self._client.connect()):
+            self._client = None
+            raise SessionError(
+                f"reconnect to {self._cfg.mainframe.host}:{self._cfg.mainframe.port} "
+                "to drive past the Hercules banner failed"
+            )
+
+    def _dismiss_hercules_banner(self, deadline: float) -> None:
+        """If the initial screen is the Hercules IPL banner, do ONE
+        disconnect+reconnect cycle (the second of the ESTABLISH_MAX_CONNECTS
+        connects) to reach the ADCD logon screen. If the banner persists
+        after the reconnect, the host is genuinely wedged → ConnectTimeout.
+        A normal ADCD welcome is left untouched.
+        """
+        client = self._client
+        assert client is not None
+        screen = client.getScreen() or ""
+        if not self._is_hercules_banner(screen):
+            return  # normal logon screen — unaffected
+
+        self._set_phase_state("hercules-banner-detected")
+        self._reconnect_once()
+        self._set_phase_state("reconnect")
+        # Wait for the post-reconnect screen (fast-fails if no field).
+        self._wait_initial_field(deadline)
+        screen = (self._client.getScreen() or "") if self._client else ""
+        if self._is_hercules_banner(screen):
+            self._set_phase_state("still-hercules-fail")
+            self._last_screen = screen
+            raise ConnectTimeout(
+                "Hercules IPL banner persisted after one reconnect; host "
+                f"wedged at the emulator console (state '{self._phase_state}')"
+            )
+        self._set_phase_state("adcd-logon")
 
     def _wait_initial_field(self, deadline: float) -> None:
         """Wait for the host to present a usable 3270 screen, fast-failing
