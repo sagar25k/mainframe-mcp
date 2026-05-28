@@ -5,10 +5,15 @@ ADCD z/OS 1.10 at 147.93.154.32:23 as userid ADCDC. Mirrors the
 phase3_verify.py shape: bootstrap test fixtures via IEBUPDTE, run cases,
 report per-case pass/fail with evidence, cleanup at end.
 
-Test members allocated under ADCDC.MCPTEST.SOURCE (RECFM=FB LRECL=80):
+Test members allocated under a RUN-UNIQUE PDS (RECFM=FB LRECL=80):
+``<userid>.MCPTEST.J<HHMMSS>``. The run-unique name avoids the
+cross-run residue documented in README §14.9 — a crashed prior run
+cannot leave a half-populated fixed-name PDS that confuses
+IEBUPDTE PARM=NEW. Cleanup at end is RC-verified (read-back probe
+confirms deletion), not fire-and-forget.
 
   HELLO   - trivial happy-path IEFBR14 job
-  BADJCL  - syntax error (PGM=) - JCL ERROR but no abend
+  BADJCL  - invalid keyword (TIMR=BOGUS) - JCL ERROR but no abend
   ABEND   - PGM=NOTHING - S806 program-not-found abend
   SLOW    - TYPRUN=HOLD - sits on input queue for cancel test
 
@@ -33,7 +38,26 @@ from mainframe_mcp.tools import (
 )
 
 
-TEST_PDS = "ADCDC.MCPTEST.SOURCE"
+def make_run_pds_name(userid: str, when: float | None = None) -> str:
+    """Run-unique test PDS name: ``<userid>.MCPTEST.J<HHMMSS>``.
+
+    Each verify run gets its own PDS so a crashed or interrupted prior
+    run cannot leave residue that confuses bootstrap (README §14.9).
+    The ``J<HHMMSS>`` qualifier is 7 chars (<= 8, starts with a letter)
+    — a valid z/OS dataset qualifier. Two runs in the same wall-clock
+    second would collide, but live verify runs are minutes apart.
+
+    Args:
+        userid: HLQ for the dataset (the submitter's userid).
+        when: optional epoch seconds (for deterministic tests); defaults
+            to the current time.
+    """
+    import time as _t
+
+    hlq = (userid or "").strip().upper() or "ADCDC"
+    secs = when if when is not None else _t.time()
+    hhmmss = _t.strftime("%H%M%S", _t.localtime(secs))
+    return f"{hlq}.MCPTEST.J{hhmmss}"
 
 
 def step(label: str, body: str = "") -> None:
@@ -77,30 +101,34 @@ def check_read_mode_gate() -> bool:
 # ── bootstrap test PDS + JCL members ──────────────────────────────────────
 
 
-def bootstrap_pds(rt) -> bool:
-    info = dataset_tools.get_dataset_info(TEST_PDS)
+def bootstrap_pds(rt, pds: str) -> bool:
+    """Allocate the run-unique PDS via IEFBR14. The name is fresh per
+    run, so the 'already exists' branch should essentially never fire —
+    if it does, a residue from a same-second prior run exists and we
+    proceed (the IEBUPDTE PARM=NEW step will surface any conflict)."""
+    info = dataset_tools.get_dataset_info(pds)
     if not info.startswith("ERROR"):
-        print("  PDS already exists; skipping allocation.")
+        print(f"  {pds} already exists (unexpected for a run-unique name); proceeding.")
         return True
 
     jobname = make_jobname(userid=rt.session.userid)
     jcl = "\n".join([
         f"//{jobname} JOB MSGCLASS=H",
         "//STEP1    EXEC PGM=IEFBR14",
-        f"//DD1      DD DSN={TEST_PDS},",
+        f"//DD1      DD DSN={pds},",
         "//            DISP=(NEW,CATLG,DELETE),",
         "//            UNIT=SYSDA,SPACE=(TRK,(5,5,10)),",
         "//            DCB=(RECFM=FB,LRECL=80,BLKSIZE=8000,DSORG=PO)",
         "//",
     ]) + "\n"
-    print(f"  allocating {TEST_PDS} via IEFBR14...")
+    print(f"  allocating {pds} via IEFBR14...")
     writer = JclWriter(rt.session, rt.cfg, rt.datasets._ispf._ensure_at_tso_ready)
     jobid = writer.submit_jcl(jcl)
     print(f"  jobid={jobid}")
     writer.wait_for_completion(jobid, timeout=60.0)
     result = writer.fetch_output(jobid)
     writer.purge_output(jobid)
-    info = dataset_tools.get_dataset_info(TEST_PDS)
+    info = dataset_tools.get_dataset_info(pds)
     if info.startswith("ERROR"):
         print(f"  POST-SUBMIT VERIFY FAIL: {info[:200]}")
         print(f"  spool tail:\n{result.text[-800:]}")
@@ -141,8 +169,8 @@ _MEMBERS: dict[str, str] = {
 }
 
 
-def bootstrap_members(rt) -> bool:
-    """Write four test JCL members in a single IEBUPDTE submit.
+def bootstrap_members(rt, pds: str) -> bool:
+    """Write four test JCL members into ``pds`` in a single IEBUPDTE submit.
 
     IEBGENER + DLM=$$ confuses ADCD's JES2 reader when the inline data
     contains TYPRUN=HOLD (the reader appears to honor it on the
@@ -165,13 +193,13 @@ def bootstrap_members(rt) -> bool:
         f"//{jobname} JOB MSGCLASS=H",
         "//STEP1    EXEC PGM=IEBUPDTE,PARM=NEW",
         "//SYSPRINT DD  SYSOUT=*",
-        f"//SYSUT2   DD  DSN={TEST_PDS},DISP=SHR",
+        f"//SYSUT2   DD  DSN={pds},DISP=SHR",
         "//SYSIN    DD  DATA,DLM=##",
         *sysin_lines,
         "##",
         "//",
     ]) + "\n"
-    print(f"  IEBUPDTE bootstrap: 4 members in one submit ({jobname})")
+    print(f"  IEBUPDTE bootstrap: 4 members into {pds} ({jobname})")
     writer = JclWriter(rt.session, rt.cfg, rt.datasets._ispf._ensure_at_tso_ready)
     try:
         jobid = writer.submit_jcl(jcl)
@@ -187,7 +215,7 @@ def bootstrap_members(rt) -> bool:
     # Verify every member is present.
     missing: list[str] = []
     for name in _MEMBERS:
-        target = f"{TEST_PDS}({name})"
+        target = f"{pds}({name})"
         if not rt.datasets.member_exists(target):
             missing.append(name)
     if missing:
@@ -197,12 +225,32 @@ def bootstrap_members(rt) -> bool:
     return True
 
 
-def cleanup_pds(rt) -> None:
+def pds_deletion_confirmed(info_probe, pds: str) -> bool:
+    """True if ``info_probe(pds)`` reports the dataset is gone.
+
+    ``get_dataset_info`` returns a string starting with ``ERROR`` when
+    the dataset is not found/cataloged. Extracted as a standalone
+    predicate so the RC-verified cleanup path is unit-testable with a
+    mock probe (no host required).
+    """
+    return info_probe(pds).startswith("ERROR")
+
+
+def cleanup_pds_verified(rt, pds: str) -> bool:
+    """Delete ``pds`` and CONFIRM the deletion via a read-back probe.
+
+    Submits IEFBR14 with DISP=(OLD,DELETE,DELETE), then checks
+    ``get_dataset_info`` reports the dataset gone. Returns True only on
+    confirmed deletion. On failure (submit raised, or the dataset is
+    still cataloged afterward) prints a WARNING naming the PDS so it can
+    be cleaned manually, and returns False — never silently assumes
+    success.
+    """
     jobname = make_jobname(userid=rt.session.userid)
     jcl = "\n".join([
         f"//{jobname} JOB MSGCLASS=H",
         "//STEP1    EXEC PGM=IEFBR14",
-        f"//DD1      DD DSN={TEST_PDS},",
+        f"//DD1      DD DSN={pds},",
         "//            DISP=(OLD,DELETE,DELETE)",
         "//",
     ]) + "\n"
@@ -212,7 +260,15 @@ def cleanup_pds(rt) -> None:
         writer.wait_for_completion(jobid, timeout=30.0)
         writer.purge_output(jobid)
     except Exception as e:
-        print(f"  (cleanup raised {e}; ignore)")
+        print(f"  (cleanup submit raised {e})")
+
+    # Let the catalog settle, then confirm deletion via read-back.
+    time.sleep(2.0)
+    if pds_deletion_confirmed(dataset_tools.get_dataset_info, pds):
+        print(f"  CLEANUP VERIFIED: {pds} deleted.")
+        return True
+    print(f"  WARNING: could not confirm deletion of {pds}; manual cleanup may be needed.")
+    return False
 
 
 # ── audit + git helpers ───────────────────────────────────────────────────
@@ -275,24 +331,19 @@ def main() -> int:
 
     rt = get_runtime()
 
-    # Pre-cleanup: a prior failed run may have left a partially-populated
-    # PDS, which would make IEBUPDTE PARM=NEW reject already-present
-    # members. Always start with a freshly allocated PDS.
-    step(f"pre-cleanup: delete {TEST_PDS} if present")
-    if not dataset_tools.get_dataset_info(TEST_PDS).startswith("ERROR"):
-        cleanup_pds(rt)
-        # The cleanup is fire-and-forget; spool may not have an RC. Give
-        # the host a beat to release the catalog entry.
-        time.sleep(2.0)
+    # Run-unique PDS: no residue from prior runs (README §14.9), so no
+    # pre-cleanup dance is needed — the name is guaranteed fresh.
+    pds = make_run_pds_name(rt.session.userid)
+    print(f"  run-unique test PDS: {pds}")
 
-    step(f"bootstrap {TEST_PDS}")
-    if not bootstrap_pds(rt):
+    step(f"bootstrap {pds}")
+    if not bootstrap_pds(rt, pds):
         session_tools.disconnect()
         return 3
 
     step("bootstrap JCL members (HELLO / BADJCL / ABEND / SLOW)")
-    if not bootstrap_members(rt):
-        cleanup_pds(rt)
+    if not bootstrap_members(rt, pds):
+        cleanup_pds_verified(rt, pds)
         session_tools.disconnect()
         return 3
 
@@ -307,7 +358,7 @@ def main() -> int:
     # ── Case 2: submit_jcl happy path ────────────────────────────────────
     step("2) submit_jcl HELLO")
     a_before = audit_count(rt, "submit_jcl")
-    out = job_tools.submit_jcl(f"{TEST_PDS}(HELLO)")
+    out = job_tools.submit_jcl(f"{pds}(HELLO)")
     print(out[:300])
     hello_job = _extract_job_id(out)
     results.append(expect("submit_jcl returns OK + job_id", out.startswith("OK:") and hello_job is not None,
@@ -408,7 +459,7 @@ def main() -> int:
 
     # ── Case 8: submit BADJCL + fetch_sysout ─────────────────────────────
     step("8) submit BADJCL → fetch_sysout shows JCL error, no abend flag")
-    out = job_tools.submit_jcl(f"{TEST_PDS}(BADJCL)")
+    out = job_tools.submit_jcl(f"{pds}(BADJCL)")
     print(out[:200])
     bad_job = _extract_job_id(out)
     if bad_job is None:
@@ -449,7 +500,7 @@ def main() -> int:
 
     # ── Case 9: ABEND triggers detect_abend + lockout ────────────────────
     step("9) submit ABEND → fetch_sysout sets abend lockout")
-    out = job_tools.submit_jcl(f"{TEST_PDS}(ABEND)")
+    out = job_tools.submit_jcl(f"{pds}(ABEND)")
     print(out[:200])
     ab_job = _extract_job_id(out)
     if ab_job is None:
@@ -489,7 +540,7 @@ def main() -> int:
 
     # ── Case 10: subsequent submit_jcl is refused while lockout active ───
     step("10) submit_jcl while abend lockout active → REFUSED")
-    out = job_tools.submit_jcl(f"{TEST_PDS}(HELLO)")
+    out = job_tools.submit_jcl(f"{pds}(HELLO)")
     print(out[:200])
     results.append(expect(
         "tool_wrapper refuses with abend-lockout message",
@@ -503,7 +554,7 @@ def main() -> int:
 
     # ── Case 11: cancel_job on a TYPRUN=HOLD job ─────────────────────────
     step("11) submit SLOW (TYPRUN=HOLD) → cancel_job CONFIRM → cancel_job apply")
-    out = job_tools.submit_jcl(f"{TEST_PDS}(SLOW)")
+    out = job_tools.submit_jcl(f"{pds}(SLOW)")
     print(out[:200])
     slow_job = _extract_job_id(out)
     if slow_job is None:
@@ -555,8 +606,10 @@ def main() -> int:
     ))
 
     # ── cleanup ───────────────────────────────────────────────────────────
-    step(f"cleanup: delete {TEST_PDS}")
-    cleanup_pds(rt)
+    step(f"cleanup: delete {pds} (RC-verified)")
+    cleanup_ok = cleanup_pds_verified(rt, pds)
+    if not cleanup_ok:
+        print(f"  NOTE: {pds} may persist; clean it manually if so.")
     rt.abend_state.clear()  # be sure nothing carries to subsequent runs
     step("disconnect", session_tools.disconnect())
 
