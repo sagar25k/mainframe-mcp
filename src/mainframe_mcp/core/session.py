@@ -70,7 +70,13 @@ class MainframeSession:
             modelName=self._cfg.mainframe.model,
             codePage=self._cfg.mainframe.code_page,
             enableTLS="yes" if self._cfg.mainframe.tls else "no",
-            timeoutInSec=self._cfg.session.connect_timeout,
+            # s3270 per-call wait. Short (field_wait_seconds, default 10)
+            # so a TCP-up/no-3270-field host fails fast instead of
+            # blocking the old 30s per waitForField.
+            timeoutInSec=int(
+                getattr(self._cfg.session, "field_wait_seconds", None)
+                or self._cfg.session.connect_timeout
+            ),
         )
         if self._cfg.mainframe.s3270_path:
             kwargs["path"] = self._cfg.mainframe.s3270_path
@@ -173,16 +179,7 @@ class MainframeSession:
             )
 
         self._set_phase_state("initial-screen")
-        try:
-            self._client.waitForField()
-        except Exception:
-            pass
-        if time.monotonic() > deadline:
-            self._last_screen = self._client.getScreen() or ""
-            raise ConnectTimeout(
-                f"establish wedged at state '{self._phase_state}'; last screen:\n"
-                f"{self._last_screen[:800]}"
-            )
+        self._wait_initial_field(deadline)
 
         # Pre-flight: scrub leftover prompts from a prior session's dirty
         # exit so the next login() lands on a clean welcome. Bounded by both
@@ -191,6 +188,41 @@ class MainframeSession:
 
         self._set_phase_state("establish-complete")
         return f"connected {self._cfg.mainframe.host}:{self._cfg.mainframe.port}"
+
+    def _wait_initial_field(self, deadline: float) -> None:
+        """Wait for the host to present a usable 3270 screen, fast-failing
+        when it doesn't.
+
+        ``waitForField`` is bounded by the s3270 per-call wait
+        (field_wait_seconds, ~10s). If after that wait the screen is still
+        blank/whitespace-only, the host accepted the TCP connection but
+        never drove a 3270 field — a VTAM/terminal-layer outage. Rather
+        than fall through to the scrub loop and burn the rest of the
+        establish budget on a screen that will never settle, fail
+        immediately with a specific message. The 45s establish ceiling
+        remains the hard backstop above this.
+        """
+        client = self._client
+        assert client is not None
+        try:
+            client.waitForField()
+        except Exception:
+            pass
+        screen = client.getScreen() or ""
+        if not screen.strip():
+            field_wait = getattr(self._cfg.session, "field_wait_seconds", 10.0)
+            self._last_screen = screen
+            raise ConnectTimeout(
+                f"host accepted TCP but presented no 3270 field within "
+                f"{float(field_wait):.0f}s — VTAM/terminal layer may be "
+                f"unavailable (state '{self._phase_state}')"
+            )
+        if time.monotonic() > deadline:
+            self._last_screen = screen
+            raise ConnectTimeout(
+                f"establish wedged at state '{self._phase_state}'; last screen:\n"
+                f"{screen[:800]}"
+            )
 
     def _scrub_stale_prompts(self, deadline: float | None = None) -> None:
         """Auto-recover the freshly-connected session from stuck prompts

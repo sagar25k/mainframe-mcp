@@ -202,3 +202,62 @@ def test_establish_state_progresses_to_complete(monkeypatch):
     monkeypatch.setattr(sess, "_build_client", lambda: client)
     sess._establish(budget=5.0)
     assert sess._phase_state == "establish-complete"
+
+
+# ── configurable field wait + no-field fast-fail ─────────────────────────
+
+
+def test_build_client_uses_field_wait_seconds_as_s3270_timeout(monkeypatch):
+    captured: dict = {}
+
+    class _Recorder:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(session_mod, "P3270Client", _Recorder)
+    sess = _session()
+    sess._cfg.session.field_wait_seconds = 7.0
+    sess._build_client()
+    # s3270 per-call wait is driven by field_wait_seconds, not the old 30.
+    assert captured["timeoutInSec"] == 7
+
+
+def test_wait_initial_field_fast_fails_on_blank_screen():
+    client = _Client(screen="   \n   \n")   # TCP up, no 3270 field
+    sess = _session()
+    sess._client = client
+    sess._cfg.session.field_wait_seconds = 10.0
+    sess._set_phase_state("initial-screen")
+
+    with pytest.raises(ConnectTimeout) as exc:
+        sess._wait_initial_field(deadline=time.monotonic() + 100.0)
+
+    msg = str(exc.value)
+    assert "no 3270 field" in msg
+    assert "VTAM" in msg
+    assert "initial-screen" in msg
+
+
+def test_wait_initial_field_passes_on_real_screen():
+    client = _Client(screen="z/OS  Application Developer System")
+    sess = _session()
+    sess._client = client
+    # Non-blank screen within deadline → no raise.
+    sess._wait_initial_field(deadline=time.monotonic() + 100.0)
+    assert "waitForField" in client.calls
+
+
+def test_establish_fast_fails_before_scrub_on_no_field(monkeypatch):
+    # Host connects but presents a blank screen → fail at initial-screen,
+    # never advancing to scrub-cycle-0 (no budget burned on scrub).
+    client = _Client(screen="", connect_ok=True)
+    sess = _session(budget=5.0)
+    monkeypatch.setattr(sess, "_build_client", lambda: client)
+
+    with pytest.raises(ConnectTimeout, match="no 3270 field"):
+        sess._establish(budget=5.0)
+
+    # Phase stopped at initial-screen — scrub never ran.
+    assert sess._phase_state == "initial-screen"
+    assert "sendPA1" not in client.calls
+    assert "clearScreen" not in client.calls

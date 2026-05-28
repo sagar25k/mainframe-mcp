@@ -33,6 +33,12 @@ class SessionCfg:
     # OUTSIDE the login budget). On overrun connect() tears the
     # subprocess down and raises ConnectTimeout.
     connect_timeout_seconds: float = 45.0
+    # s3270 per-call wait used as P3270Client timeoutInSec — bounds a
+    # single waitForField. Kept short so "host accepted TCP but never
+    # presented a 3270 field" (a VTAM/terminal-layer outage) fails in
+    # ~field_wait_seconds instead of the old 30s, well inside the
+    # establish ceiling.
+    field_wait_seconds: float = 10.0
     # Hard upper bound on a full login() drive. A wedged or slow s3270
     # can otherwise block login indefinitely (each waitForField can wait
     # up to connect_timeout, and login loops many times). On exceeding
