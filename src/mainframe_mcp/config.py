@@ -24,6 +24,16 @@ class SessionCfg:
     connect_timeout: int = 30
     keystroke_delay: float = 0.3
     screen_change_timeout: int = 10
+    # Hard upper bound on a full login() drive. A wedged or slow s3270
+    # can otherwise block login indefinitely (each waitForField can wait
+    # up to connect_timeout, and login loops many times). On exceeding
+    # this budget login tears down the subprocess and raises LoginTimeout.
+    login_timeout_seconds: float = 60.0
+    # Per-step ceiling inside the login drive. If a single wait pushes
+    # past the running login deadline, the drive aborts early with a
+    # ScreenTimeout that captures the last screen so we can see WHERE it
+    # wedged (logon panel / password prompt / post-logon banner).
+    step_timeout_seconds: float = 10.0
 
 
 @dataclass(slots=True)

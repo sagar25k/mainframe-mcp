@@ -14,6 +14,16 @@ class LoginError(SessionError):
     """RACF login rejected or password missing."""
 
 
+class LoginTimeout(SessionError):
+    """login() exceeded its total time budget and was torn down.
+
+    Raised when the login drive thread is still running after
+    ``session.login_timeout_seconds`` — typically because a wedged or
+    very slow s3270 blocked a wait primitive. The s3270 subprocess is
+    gracefully closed and reaped before this is raised.
+    """
+
+
 class ScreenTimeout(MainframeError):
     """wait_for_text / wait_for_change exceeded timeout."""
 

@@ -14,7 +14,7 @@ except Exception:  # pragma: no cover - import-time guard for environments witho
     P3270Client = None  # type: ignore[assignment]
 
 from ..config import Config
-from .exceptions import LoginError, ScreenTimeout, SessionError
+from .exceptions import LoginError, LoginTimeout, ScreenTimeout, SessionError
 from .screen_parser import format_screen, normalize_screen
 
 logger = logging.getLogger("mainframe_mcp.session")
@@ -46,6 +46,10 @@ class MainframeSession:
         self._lock = threading.RLock()
         self._last_screen: str = ""
         self._password_failures: dict[str, int] = {}
+        # Last reached login milestone — surfaced in LoginTimeout messages
+        # and logged at each transition so a future hang shows where it
+        # wedged even if login() never returns.
+        self._login_state: str = "init"
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def _build_client(self) -> P3270Client:  # type: ignore[type-arg]
@@ -314,7 +318,72 @@ class MainframeSession:
                 self.login(self._userid)
 
     # ── auth ────────────────────────────────────────────────────────────
+    def _set_login_state(self, state: str) -> None:
+        """Record + log the current login milestone. The last value set
+        is surfaced in LoginTimeout messages and persists in logs even
+        if login() never returns (the diagnostic missing on the last
+        hang)."""
+        self._login_state = state
+        logger.info("login state: %s", state)
+
+    def _bounded_wait(self, deadline: float) -> None:
+        """waitForField, then enforce the running login deadline.
+
+        ``waitForField`` itself can block up to the s3270 connect_timeout;
+        this can't preempt a call already in flight, but it bounds the
+        drive BETWEEN steps so one slow-but-returning step can't silently
+        chain into a multi-minute total. On overrun it raises a
+        ScreenTimeout that captures the last screen so the wedge point is
+        visible.
+        """
+        client = self._client
+        assert client is not None
+        try:
+            client.waitForField()
+        except Exception:
+            pass
+        if time.monotonic() > deadline:
+            self._last_screen = client.getScreen() or ""
+            raise ScreenTimeout(
+                f"login step wedged at state '{self._login_state}'; last screen:\n"
+                f"{self._last_screen[:800]}"
+            )
+
+    def _teardown_after_login_failure(self) -> None:
+        """Tear down the client after a failed or timed-out login.
+
+        Attempt a graceful TN3270 close (``client.disconnect`` issues the
+        s3270 Disconnect so the host sees a clean session close) BEFORE
+        reaping the subprocess. Orphan-mitigation rationale: a clean close
+        lets RACF/TSO release the session promptly, whereas a raw TCP cut
+        (process kill) leaves a dangling session that must wait out the
+        TSO timeout — exactly what created orphans during the last hang.
+        ``endSession`` then reaps the s3270 subprocess so no PID leaks.
+        """
+        client = self._client
+        if client is None:
+            return
+        try:
+            client.disconnect()   # graceful TN3270 close — orphan mitigation
+        except Exception as e:  # pragma: no cover - best-effort teardown
+            logger.debug("graceful disconnect during teardown raised %s", e)
+        try:
+            client.endSession()   # reap the s3270 subprocess (no leftover PID)
+        except Exception as e:  # pragma: no cover
+            logger.debug("endSession during teardown raised %s", e)
+        self._client = None
+
     def login(self, userid: str) -> str:
+        """Log in to TSO as ``userid`` within a hard time budget.
+
+        The login drive runs on a worker thread; the caller waits up to
+        ``session.login_timeout_seconds``. If the drive is still running
+        after the budget (a wedged s3270 blocking a wait primitive), the
+        subprocess is gracefully closed + reaped and LoginTimeout is
+        raised — login can no longer block indefinitely. Any drive
+        failure (timeout, unexpected screen, exception) takes the same
+        graceful-teardown path to minimise host-side orphan creation.
+        """
         with self._lock:
             failures = self._password_failures.get(userid, 0)
             if failures >= self.MAX_PASSWORD_FAILURES:
@@ -334,92 +403,132 @@ class MainframeSession:
                 )
 
             self._userid = userid
-            client = self._client
+            budget = float(getattr(self._cfg.session, "login_timeout_seconds", 60.0))
+            outcome: dict[str, object] = {}
 
-            for attempt, mark_reconnect in enumerate((False, True)):
-                # Drive to the TSO/E LOGON panel from wherever we are (welcome screen,
-                # recovery prompt, or rejected-logon scrollback).
-                self._drive_to_tso_logon_panel(userid)
-
-                # Cursor is parked in Password field by z/OS. Type, optionally tab to
-                # the Reconnect option and stamp 'S' to re-attach a dangling session.
-                client.sendText(password)
-                if mark_reconnect:
-                    # From Password: 10 Tabs to reach the Reconnect option mark
-                    # (New Password, Procedure, Group Ident, Acct Nmbr, Size, Perform,
-                    #  Command, Nomail mark, Nonotice mark, Reconnect mark).
-                    for _ in range(10):
-                        client.sendTab()
-                    client.sendText("S")
-                client.sendEnter()
-
-                # Allow the host time to process and emit a result.
-                time.sleep(1.0)
+            def _worker() -> None:
                 try:
-                    client.waitForField()
-                except Exception:
-                    pass
-                screen = client.getScreen() or ""
-                upper = screen.upper()
+                    outcome["value"] = self._login_drive(userid, password, budget)
+                except BaseException as e:  # captured; re-raised on the caller thread
+                    outcome["error"] = e
 
-                if "ALREADY LOGGED ON" in upper or "IKJ56425I" in upper:
-                    if attempt == 0:
-                        # Retry with Reconnect mark.
-                        continue
-                    raise LoginError(
-                        f"userid {userid} already logged on and Reconnect attempt rejected"
-                    )
-                break
+            self._set_login_state("starting")
+            worker = threading.Thread(target=_worker, name="login-drive", daemon=True)
+            worker.start()
+            # Join slightly past the drive's own deadline so the drive's
+            # in-band ScreenTimeout fires first when it can; the hard cap
+            # below only triggers when the drive is blocked inside s3270.
+            worker.join(budget + 0.5)
 
-            # Skip past PROC / ACCT messages → wait for TSO READY or any ISPF panel.
-            # "RECONNECT SUCCESSFUL" is only a partial signal: another ENTER may be
-            # needed to reach the actual ISPF panel or TSO READY beneath it.
-            for _ in range(20):
-                try:
-                    client.waitForField()
-                except Exception:
-                    pass
-                screen = client.getScreen() or ""
-                upper = screen.upper()
-                if self._login_rejected(upper):
-                    self._password_failures[userid] = (
-                        self._password_failures.get(userid, 0) + 1
-                    )
-                    raise LoginError(
-                        f"RACF logon rejected for {userid} "
-                        f"(consecutive failures: {self._password_failures[userid]}/"
-                        f"{self.MAX_PASSWORD_FAILURES}): see screen"
-                    )
-                if self._at_tso_ready(upper) or self._inside_ispf(upper):
-                    break
-                client.sendEnter()
-                time.sleep(self._cfg.session.keystroke_delay)
-            else:
-                raise LoginError("logon never reached READY/ISPF")
+            if worker.is_alive():
+                logger.warning(
+                    "login() exceeded %.1fs budget at state '%s'; tearing down s3270",
+                    budget, self._login_state,
+                )
+                self._teardown_after_login_failure()
+                raise LoginTimeout(
+                    f"login exceeded {budget:.0f}s budget; last reached state: "
+                    f"'{self._login_state}'. s3270 torn down gracefully."
+                )
 
-            # If the reconnect landed on a stale TSO recovery prompt (from a prior
-            # session that died mid-command), abort it with PA1 so callers find a
-            # clean state.
-            for _ in range(4):
-                screen = client.getScreen() or ""
-                upper = screen.upper()
-                if (
-                    "REENTER THIS OPERAND" in upper
-                    or "IKJ56700A ENTER" in upper
-                    or "IKJ56702I INVALID" in upper
-                ):
-                    client.sendPA(1)
-                    time.sleep(0.4)
-                    try:
-                        client.waitForField()
-                    except Exception:
-                        pass
-                    continue
-                break
+            if "error" in outcome:
+                # Graceful teardown on ANY failure path, then re-raise.
+                self._teardown_after_login_failure()
+                raise outcome["error"]  # type: ignore[misc]
 
-            # Reset consecutive-failure counter on success.
+            # Success: reset the consecutive-failure counter.
             self._password_failures[userid] = 0
-            return f"logged in as {userid}"
+            return outcome["value"]  # type: ignore[return-value]
+
+    def _login_drive(self, userid: str, password: str, budget: float) -> str:
+        """The actual LOGON-panel drive. Runs on a worker thread under a
+        deadline; raises LoginError / ScreenTimeout on failure. Never
+        acquires self._lock (the caller already holds it)."""
+        client = self._client
+        assert client is not None
+        deadline = time.monotonic() + budget
+        self._set_login_state("connected")
+
+        for attempt, mark_reconnect in enumerate((False, True)):
+            # Drive to the TSO/E LOGON panel from wherever we are (welcome screen,
+            # recovery prompt, or rejected-logon scrollback).
+            self._set_login_state(f"logon-panel(attempt={attempt})")
+            self._drive_to_tso_logon_panel(userid)
+
+            # Cursor is parked in Password field by z/OS. Type, optionally tab to
+            # the Reconnect option and stamp 'S' to re-attach a dangling session.
+            self._set_login_state("password-prompt")
+            client.sendText(password)
+            if mark_reconnect:
+                # From Password: 10 Tabs to reach the Reconnect option mark
+                # (New Password, Procedure, Group Ident, Acct Nmbr, Size, Perform,
+                #  Command, Nomail mark, Nonotice mark, Reconnect mark).
+                for _ in range(10):
+                    client.sendTab()
+                client.sendText("S")
+            client.sendEnter()
+            self._set_login_state("password-sent")
+
+            # Allow the host time to process and emit a result.
+            time.sleep(1.0)
+            self._bounded_wait(deadline)
+            screen = client.getScreen() or ""
+            upper = screen.upper()
+
+            if "ALREADY LOGGED ON" in upper or "IKJ56425I" in upper:
+                if attempt == 0:
+                    # Retry with Reconnect mark.
+                    self._set_login_state("reconnect-retry")
+                    continue
+                raise LoginError(
+                    f"userid {userid} already logged on and Reconnect attempt rejected"
+                )
+            break
+
+        # Skip past PROC / ACCT messages → wait for TSO READY or any ISPF panel.
+        # "RECONNECT SUCCESSFUL" is only a partial signal: another ENTER may be
+        # needed to reach the actual ISPF panel or TSO READY beneath it.
+        self._set_login_state("post-logon-wait")
+        for _ in range(20):
+            self._bounded_wait(deadline)
+            screen = client.getScreen() or ""
+            upper = screen.upper()
+            if self._login_rejected(upper):
+                self._password_failures[userid] = (
+                    self._password_failures.get(userid, 0) + 1
+                )
+                raise LoginError(
+                    f"RACF logon rejected for {userid} "
+                    f"(consecutive failures: {self._password_failures[userid]}/"
+                    f"{self.MAX_PASSWORD_FAILURES}): see screen"
+                )
+            if self._at_tso_ready(upper) or self._inside_ispf(upper):
+                break
+            client.sendEnter()
+            time.sleep(self._cfg.session.keystroke_delay)
+        else:
+            raise LoginError("logon never reached READY/ISPF")
+
+        # If the reconnect landed on a stale TSO recovery prompt (from a prior
+        # session that died mid-command), abort it with PA1 so callers find a
+        # clean state.
+        self._set_login_state("recovery-scrub")
+        for _ in range(4):
+            screen = client.getScreen() or ""
+            upper = screen.upper()
+            if (
+                "REENTER THIS OPERAND" in upper
+                or "IKJ56700A ENTER" in upper
+                or "IKJ56702I INVALID" in upper
+            ):
+                client.sendPA(1)
+                time.sleep(0.4)
+                self._bounded_wait(deadline)
+                continue
+            break
+
+        self._set_login_state("ready")
+        return f"logged in as {userid}"
 
     # ── login helpers ───────────────────────────────────────────────────
     @staticmethod
