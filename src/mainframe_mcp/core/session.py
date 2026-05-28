@@ -225,33 +225,54 @@ class MainframeSession:
                 "to drive past the Hercules banner failed"
             )
 
+    # Fresh new-session reconnects to bypass the Hercules splash. The
+    # splash is X SYSTEM keyboard-locked — keys don't advance it; only a
+    # brand-new TN3270 session reaches the ADCD logon. The host can flap
+    # between presenting the splash and the logon, so we retry a few
+    # fresh connects. Budget arithmetic: initial field wait (~10s) +
+    # N × (clean close + new connect + field wait ~10s). With N=4 the
+    # worst case is well inside connect_timeout_seconds=90.
+    BANNER_RECONNECT_MAX_ATTEMPTS = 4
+
     def _dismiss_hercules_banner(self, deadline: float) -> None:
-        """If the initial screen is the Hercules IPL banner, do ONE
-        disconnect+reconnect cycle (the second of the ESTABLISH_MAX_CONNECTS
-        connects) to reach the ADCD logon screen. If the banner persists
-        after the reconnect, the host is genuinely wedged → ConnectTimeout.
-        A normal ADCD welcome is left untouched.
+        """Bypass the Hercules emulator splash by opening fresh sessions.
+
+        The splash ("My PC thinks it's a MAINFRAME", S/370 ESA/390 …) is
+        presented X SYSTEM keyboard-locked. Keys do NOT advance it (an
+        in-place CLEAR/ENTER just wedges waitForField, since no field is
+        ever presented). The operator-confirmed recovery is to open a
+        NEW SESSION — and because the host flaps between splash and
+        logon, we retry up to BANNER_RECONNECT_MAX_ATTEMPTS fresh
+        new-session reconnects. Each reconnect cleanly closes the prior
+        s3270 (FIX-1 _close_client, force-kill fallback → no PID
+        accumulation) before spawning the next. A normal ADCD welcome is
+        left untouched.
         """
         client = self._client
         assert client is not None
-        screen = client.getScreen() or ""
-        if not self._is_hercules_banner(screen):
+        if not self._is_hercules_banner(client.getScreen() or ""):
             return  # normal logon screen — unaffected
 
         self._set_phase_state("hercules-banner-detected")
-        self._reconnect_once()
-        self._set_phase_state("reconnect")
-        # Wait for the post-reconnect screen (fast-fails if no field).
-        self._wait_initial_field(deadline)
-        screen = (self._client.getScreen() or "") if self._client else ""
-        if self._is_hercules_banner(screen):
-            self._set_phase_state("still-hercules-fail")
-            self._last_screen = screen
-            raise ConnectTimeout(
-                "Hercules IPL banner persisted after one reconnect; host "
-                f"wedged at the emulator console (state '{self._phase_state}')"
-            )
-        self._set_phase_state("adcd-logon")
+        for attempt in range(1, self.BANNER_RECONNECT_MAX_ATTEMPTS + 1):
+            if time.monotonic() > deadline:
+                break
+            self._set_phase_state(f"reconnect-attempt-{attempt}")
+            self._reconnect_once()  # bounded close + brand-new connect
+            self._wait_initial_field(deadline)
+            screen = (self._client.getScreen() or "") if self._client else ""
+            if not self._is_hercules_banner(screen):
+                self._set_phase_state("adcd-logon")
+                return
+            self._set_phase_state(f"banner-persists-attempt-{attempt}")
+
+        self._set_phase_state("all-attempts-exhausted-fail")
+        self._last_screen = (self._client.getScreen() or "") if self._client else ""
+        raise ConnectTimeout(
+            f"Hercules banner persisted after {self.BANNER_RECONNECT_MAX_ATTEMPTS} "
+            "fresh reconnects; host may be mid-IPL or flapping "
+            f"(state '{self._phase_state}')"
+        )
 
     def _wait_initial_field(self, deadline: float) -> None:
         """Wait for the host to present a usable 3270 screen, fast-failing

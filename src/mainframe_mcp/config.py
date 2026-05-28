@@ -32,7 +32,11 @@ class SessionCfg:
     # otherwise loop here unbounded (the scrub + reconnect path sits
     # OUTSIDE the login budget). On overrun connect() tears the
     # subprocess down and raises ConnectTimeout.
-    connect_timeout_seconds: float = 45.0
+    # Sized to fit the Hercules-banner bypass: initial field wait (~10s)
+    # + up to BANNER_RECONNECT_MAX_ATTEMPTS (4) fresh reconnects, each
+    # ~(clean close + connect + field wait ~10s). 90s leaves margin for
+    # the flapping-host case while still being a hard backstop.
+    connect_timeout_seconds: float = 90.0
     # s3270 per-call wait used as P3270Client timeoutInSec — bounds a
     # single waitForField. Kept short so "host accepted TCP but never
     # presented a 3270 field" (a VTAM/terminal-layer outage) fails in

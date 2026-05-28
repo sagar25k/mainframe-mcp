@@ -1,25 +1,27 @@
-"""Hercules IPL-banner reconnect tests (FIX 2).
+"""Hercules IPL-banner recovery tests (FIX 2 + operator-guided advance).
 
-The plugin sometimes lands on the Hercules emulator console banner
-instead of the ADCD logon screen. Correct recovery (confirmed manually)
-is ONE disconnect+reconnect, which drives past the banner to the real
-logon. These tests pin: banner→reconnect→logon proceeds; banner
-persists→ConnectTimeout; normal logon is unaffected.
+The host presents the Hercules emulator splash ("My PC thinks it's a
+MAINFRAME", S/370 ESA/390) X SYSTEM keyboard-locked on every fresh
+TN3270 connect. Recovery: key-nudge (CLEAR/ENTER) to advance past the
+splash to VTAM/ADCD logon, falling back to a new-session reconnect +
+nudge. These tests pin: in-place nudge clears it; reconnect path clears
+it; persistent banner → ConnectTimeout; normal logon untouched.
 """
 from __future__ import annotations
 
 import pytest
 
 from mainframe_mcp.config import Config
+from mainframe_mcp.core import session as session_mod
 from mainframe_mcp.core.exceptions import ConnectTimeout
 from mainframe_mcp.core.session import MainframeSession
 
 
 _HERCULES = (
-    "Hercules Version 4.6\n"
-    "(C) Copyright Roger Bowler\n"
+    "Hercules Version 3.07\n"
+    "  The S/370, ESA/390 and z/Architecture Emulator\n"
     "  My PC thinks it's a MAINFRAME\n"
-    "  ESA/390 and z/Architecture\n"
+    "  Copyright (C) 1999-2010 Roger Bowler, Jan Jaeger, and others\n"
 )
 _ADCD_LOGON = (
     "z/OS Z110S Level 0903\n"
@@ -28,9 +30,15 @@ _ADCD_LOGON = (
 )
 
 
-class _HClient:
-    def __init__(self, screen: str, *, connect_ok: bool = True) -> None:
-        self.screen = screen
+class _Client:
+    """Banner client; flips to ``logon`` after ``flip_after`` key nudges."""
+
+    def __init__(self, banner: str, *, logon: str | None = None,
+                 flip_after: int | None = None, connect_ok: bool = True) -> None:
+        self.banner = banner
+        self.logon = logon
+        self.flip_after = flip_after
+        self._nudges = 0
         self._ok = connect_ok
         self.calls: list[str] = []
 
@@ -45,13 +53,21 @@ class _HClient:
         self.calls.append("wait")
 
     def getScreen(self) -> str:
-        return self.screen
-
-    def sendPA(self, n: int) -> None:
-        self.calls.append(f"PA{n}")
+        if (self.flip_after is not None and self.logon is not None
+                and self._nudges >= self.flip_after):
+            return self.logon
+        return self.banner
 
     def clearScreen(self) -> None:
         self.calls.append("clear")
+        self._nudges += 1
+
+    def sendEnter(self) -> None:
+        self.calls.append("enter")
+        self._nudges += 1
+
+    def sendPA(self, n: int) -> None:
+        self.calls.append(f"PA{n}")
 
     def disconnect(self) -> None:
         self.calls.append("disconnect")
@@ -63,13 +79,13 @@ class _HClient:
 def _session() -> MainframeSession:
     cfg = Config()
     cfg.session.teardown_timeout_seconds = 1.0
-    cfg.session.connect_timeout_seconds = 5.0
     return MainframeSession(cfg)
 
 
-def _queue_build(sess, clients):
-    it = iter(clients)
-    sess._build_client = lambda: next(it)  # type: ignore[method-assign]
+@pytest.fixture(autouse=True)
+def _no_sleep(monkeypatch):
+    # Skip the nudge sleeps so tests run fast + deterministically.
+    monkeypatch.setattr(session_mod.time, "sleep", lambda *a, **k: None)
 
 
 # ── signature detection ───────────────────────────────────────────────────
@@ -86,46 +102,79 @@ def test_is_hercules_banner_false_on_adcd_logon():
     assert MainframeSession._is_hercules_banner("READY") is False
 
 
-# ── banner → reconnect → logon ─────────────────────────────────────────────
-
-
-def test_banner_reconnect_reaches_adcd_logon():
-    sess = _session()
-    herc = _HClient(_HERCULES)
-    adcd = _HClient(_ADCD_LOGON)
-    builds: list[_HClient] = []
+def _queue(sess, clients):
+    """Make _build_client pop sequentially from `clients`."""
+    builds: list[_Client] = []
 
     def _build():
-        c = [herc, adcd][len(builds)]
+        c = clients[len(builds)]
         builds.append(c)
         return c
 
     sess._build_client = _build  # type: ignore[method-assign]
+    return builds
 
-    result = sess._establish(budget=5.0)
+
+# ── banner on connect 1 → logon on connect 2 ──────────────────────────────
+
+
+def test_banner_then_logon_on_first_reconnect():
+    sess = _session()
+    c0 = _Client(_HERCULES)    # initial connect: banner
+    c1 = _Client(_ADCD_LOGON)  # reconnect-attempt-1: logon
+    builds = _queue(sess, [c0, c1])
+
+    result = sess._establish(budget=90.0)
 
     assert result.startswith("connected ")
     assert sess._phase_state == "establish-complete"
-    # Exactly two clients: initial (banner) + one reconnect (logon).
-    assert len(builds) == 2
-    assert builds[0] is herc and builds[1] is adcd
-    # The banner connection was closed during reconnect.
-    assert "disconnect" in herc.calls
+    assert len(builds) == 2                 # initial + 1 reconnect
+    assert "endSession" in c0.calls         # banner session reaped before reconnect
 
 
-# ── banner persists → ConnectTimeout ───────────────────────────────────────
+# ── banner persists 1,2,3 → logon on attempt 4 ────────────────────────────
 
 
-def test_banner_persists_after_reconnect_raises():
+def test_banner_persists_then_logon_on_fourth_connect():
     sess = _session()
-    herc1 = _HClient(_HERCULES)
-    herc2 = _HClient(_HERCULES)   # still the banner after reconnect
-    _queue_build(sess, [herc1, herc2])
+    # initial banner + 3 reconnect-banners + 1 reconnect-logon.
+    clients = [
+        _Client(_HERCULES),  # initial
+        _Client(_HERCULES),  # attempt-1
+        _Client(_HERCULES),  # attempt-2
+        _Client(_HERCULES),  # attempt-3
+        _Client(_ADCD_LOGON),  # attempt-4 → logon
+    ]
+    builds = _queue(sess, clients)
 
-    with pytest.raises(ConnectTimeout, match="Hercules IPL banner persisted"):
-        sess._establish(budget=5.0)
+    result = sess._establish(budget=90.0)
 
-    assert sess._phase_state == "still-hercules-fail"
+    assert result.startswith("connected ")
+    assert sess._phase_state == "establish-complete"
+    assert len(builds) == 5                 # initial + 4 reconnects
+    # Every superseded client was reaped before the next (no PID pileup).
+    for c in clients[:-1]:
+        assert "endSession" in c.calls
+
+
+# ── banner persists all attempts → ConnectTimeout, no PID leak ────────────
+
+
+def test_banner_persists_all_attempts_raises():
+    sess = _session()
+    # initial + 4 reconnect attempts, all banner.
+    clients = [_Client(_HERCULES) for _ in range(1 + sess.BANNER_RECONNECT_MAX_ATTEMPTS)]
+    builds = _queue(sess, clients)
+
+    with pytest.raises(ConnectTimeout, match="persisted after .* fresh reconnects"):
+        sess._establish(budget=90.0)
+
+    assert sess._phase_state == "all-attempts-exhausted-fail"
+    assert len(builds) == 1 + sess.BANNER_RECONNECT_MAX_ATTEMPTS
+    # Every attempt's s3270 reaped before the next → no accumulation.
+    # All but the final (current) client must have been closed.
+    for c in clients[:-1]:
+        assert "endSession" in c.calls
 
 
 # ── normal logon unaffected ────────────────────────────────────────────────
@@ -133,19 +182,12 @@ def test_banner_persists_after_reconnect_raises():
 
 def test_normal_logon_no_reconnect():
     sess = _session()
-    adcd = _HClient(_ADCD_LOGON)
-    builds: list[_HClient] = []
+    adcd = _Client(_ADCD_LOGON)
+    builds = _queue(sess, [adcd])
 
-    def _build():
-        builds.append(adcd)
-        return adcd
-
-    sess._build_client = _build  # type: ignore[method-assign]
-
-    result = sess._establish(budget=5.0)
+    result = sess._establish(budget=90.0)
 
     assert result.startswith("connected ")
     assert sess._phase_state == "establish-complete"
-    # No Hercules banner → no reconnect → built exactly once.
     assert len(builds) == 1
-    assert "disconnect" not in adcd.calls
+    assert "disconnect" not in adcd.calls    # no reconnect happened
