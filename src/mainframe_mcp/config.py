@@ -39,6 +39,11 @@ class SessionCfg:
     # ~field_wait_seconds instead of the old 30s, well inside the
     # establish ceiling.
     field_wait_seconds: float = 10.0
+    # Hard bound on the graceful s3270 close (disconnect + endSession).
+    # Those calls write to s3270 and block on a pipe read for the reply;
+    # a wedged s3270 makes them hang forever, which would defeat the whole
+    # bounded-session design. On overrun we force-kill the subprocess.
+    teardown_timeout_seconds: float = 10.0
     # Hard upper bound on a full login() drive. A wedged or slow s3270
     # can otherwise block login indefinitely (each waitForField can wait
     # up to connect_timeout, and login loops many times). On exceeding

@@ -320,11 +320,11 @@ class MainframeSession:
                 except Exception as e:  # pragma: no cover
                     logger.debug("graceful logoff raised %s", e)
                     status = "dirty"
-            try:
-                self._client.disconnect()
-                self._client.endSession()
-            except Exception as e:  # pragma: no cover
-                logger.debug("subprocess close raised %s", e)
+            # Bounded subprocess close: graceful, then force-kill if s3270
+            # is wedged so disconnect() itself can never hang.
+            how = self._close_client(self._client)
+            if how == "forced" and status == "clean":
+                status = "dirty"  # forced kill means the close wasn't clean
             self._client = None
             return f"disconnected ({status})"
 
@@ -503,28 +503,87 @@ class MainframeSession:
                 f"{self._last_screen[:800]}"
             )
 
-    def _teardown_after_login_failure(self) -> None:
-        """Tear down the client after a failed or timed-out login.
+    @staticmethod
+    def _force_kill_client(client) -> None:
+        """Force-terminate the s3270 subprocess directly via its Popen
+        handle. Used when the graceful close (disconnect/endSession) hangs
+        because s3270 is wedged on its pipe. terminate → wait → kill →
+        wait, all best-effort and safe on an already-dead process."""
+        subpro = getattr(getattr(client, "s3270", None), "subpro", None)
+        if subpro is None:
+            return
+        try:
+            subpro.terminate()
+        except Exception:
+            pass
+        try:
+            subpro.wait(timeout=2.0)
+            return
+        except Exception:
+            pass
+        try:
+            subpro.kill()
+        except Exception:
+            pass
+        try:
+            subpro.wait(timeout=2.0)
+        except Exception:
+            pass
 
-        Attempt a graceful TN3270 close (``client.disconnect`` issues the
-        s3270 Disconnect so the host sees a clean session close) BEFORE
-        reaping the subprocess. Orphan-mitigation rationale: a clean close
-        lets RACF/TSO release the session promptly, whereas a raw TCP cut
-        (process kill) leaves a dangling session that must wait out the
-        TSO timeout — exactly what created orphans during the last hang.
-        ``endSession`` then reaps the s3270 subprocess so no PID leaks.
+    def _close_client(self, client) -> str:
+        """Bounded graceful close with force-kill fallback.
+
+        Runs the graceful TN3270 close (``disconnect`` then ``endSession``)
+        on a worker thread and waits ``session.teardown_timeout_seconds``.
+        Those calls block on an s3270 pipe read for the reply; a wedged
+        s3270 makes them hang forever. On overrun the s3270 subprocess is
+        force-killed via its Popen handle so no PID leaks and the caller
+        never blocks past the budget. Returns 'graceful' or 'forced'.
+        """
+        if client is None:
+            return "graceful"
+        budget = float(getattr(self._cfg.session, "teardown_timeout_seconds", 10.0))
+
+        def _graceful() -> None:
+            # disconnect: clean TN3270 close (orphan mitigation — lets the
+            # host release the session instead of waiting out the timeout).
+            try:
+                client.disconnect()
+            except Exception as e:  # pragma: no cover - best-effort
+                logger.debug("graceful disconnect raised %s", e)
+            # endSession: reap the s3270 subprocess via its Quit command.
+            try:
+                client.endSession()
+            except Exception as e:  # pragma: no cover
+                logger.debug("endSession raised %s", e)
+
+        worker = threading.Thread(target=_graceful, name="s3270-close", daemon=True)
+        worker.start()
+        worker.join(budget)
+        if worker.is_alive():
+            logger.warning(
+                "graceful s3270 close exceeded %.1fs; force-killing subprocess",
+                budget,
+            )
+            self._force_kill_client(client)
+            return "forced"
+        logger.info("s3270 closed gracefully")
+        return "graceful"
+
+    def _teardown_after_login_failure(self) -> None:
+        """Tear down the client after a failed or timed-out login/connect.
+
+        Uses the bounded :meth:`_close_client`: a graceful TN3270 close
+        (disconnect → endSession) is attempted first — orphan mitigation,
+        since a clean close lets RACF/TSO release the session promptly —
+        but it is capped by teardown_timeout_seconds and falls back to a
+        direct subprocess force-kill if s3270 is wedged. Either way the
+        client reference is cleared so no PID leaks.
         """
         client = self._client
         if client is None:
             return
-        try:
-            client.disconnect()   # graceful TN3270 close — orphan mitigation
-        except Exception as e:  # pragma: no cover - best-effort teardown
-            logger.debug("graceful disconnect during teardown raised %s", e)
-        try:
-            client.endSession()   # reap the s3270 subprocess (no leftover PID)
-        except Exception as e:  # pragma: no cover
-            logger.debug("endSession during teardown raised %s", e)
+        self._close_client(client)
         self._client = None
 
     def login(self, userid: str) -> str:
