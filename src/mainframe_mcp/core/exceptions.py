@@ -24,6 +24,18 @@ class LoginTimeout(SessionError):
     """
 
 
+class ConnectTimeout(SessionError):
+    """connect() session-establish phase exceeded its time budget.
+
+    Covers the TCP connect + initial screen wait + stale-prompt scrub
+    that run before login() takes over. Raised when the establish drive
+    is still running after ``session.connect_timeout_seconds``, or when
+    the scrub loop can't settle the screen within its iteration cap /
+    the establish deadline. The s3270 subprocess is gracefully closed
+    and reaped before this is raised.
+    """
+
+
 class ScreenTimeout(MainframeError):
     """wait_for_text / wait_for_change exceeded timeout."""
 

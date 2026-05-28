@@ -14,7 +14,13 @@ except Exception:  # pragma: no cover - import-time guard for environments witho
     P3270Client = None  # type: ignore[assignment]
 
 from ..config import Config
-from .exceptions import LoginError, LoginTimeout, ScreenTimeout, SessionError
+from .exceptions import (
+    ConnectTimeout,
+    LoginError,
+    LoginTimeout,
+    ScreenTimeout,
+    SessionError,
+)
 from .screen_parser import format_screen, normalize_screen
 
 logger = logging.getLogger("mainframe_mcp.session")
@@ -50,6 +56,9 @@ class MainframeSession:
         # and logged at each transition so a future hang shows where it
         # wedged even if login() never returns.
         self._login_state: str = "init"
+        # Same idea for the session-establish phase (connect + scrub),
+        # surfaced in ConnectTimeout messages.
+        self._phase_state: str = "init"
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def _build_client(self) -> P3270Client:  # type: ignore[type-arg]
@@ -67,29 +76,123 @@ class MainframeSession:
             kwargs["path"] = self._cfg.mainframe.s3270_path
         return P3270Client(**kwargs)
 
+    def _set_phase_state(self, state: str) -> None:
+        """Record + log the current establish-phase milestone, surfaced in
+        ConnectTimeout messages and persisted in logs even if connect()
+        never returns."""
+        self._phase_state = state
+        logger.info("establish state: %s", state)
+
+    # Max stale-prompt scrub cycles before we declare the screen un-settleable.
+    SCRUB_MAX_CYCLES = 5
+    # Max TCP (re)connect attempts in the establish path. One initial + one
+    # retry; beyond that we fail rather than loop spawning s3270 forever.
+    ESTABLISH_MAX_CONNECTS = 2
+
     def connect(self) -> str:
+        """Open a TN3270 session within a hard establish budget.
+
+        The establish drive (TCP connect → initial screen → stale-prompt
+        scrub) runs on a worker thread; the caller waits up to
+        ``session.connect_timeout_seconds``. If the drive is still running
+        after the budget — a wedged s3270 or a banner that won't settle —
+        the subprocess is gracefully closed + reaped and ConnectTimeout is
+        raised. connect() can no longer loop or block indefinitely.
+
+        Combined-budget note (requirement 5): a full session open is
+        connect() then login(). Each phase is independently capped, so the
+        chain cannot exceed connect_timeout_seconds + login_timeout_seconds
+        (default 45 + 60 = 105 s). Neither wrapper can be bypassed: connect
+        returns/raises within its budget before login is ever called.
+        """
         with self._lock:
             if self._client and self._client.isConnected():
                 return "already connected"
-            self._client = self._build_client()
-            ok = self._client.connect()
-            if not ok:
-                self._client = None
-                raise SessionError(
-                    f"connect to {self._cfg.mainframe.host}:{self._cfg.mainframe.port} failed"
+
+            budget = float(getattr(self._cfg.session, "connect_timeout_seconds", 45.0))
+            outcome: dict[str, object] = {}
+
+            def _worker() -> None:
+                try:
+                    outcome["value"] = self._establish(budget)
+                except BaseException as e:  # captured; re-raised on caller thread
+                    outcome["error"] = e
+
+            self._set_phase_state("establish-start")
+            worker = threading.Thread(target=_worker, name="establish", daemon=True)
+            worker.start()
+            worker.join(budget + 0.5)
+
+            if worker.is_alive():
+                logger.warning(
+                    "connect() exceeded %.1fs budget at state '%s'; tearing down s3270",
+                    budget, self._phase_state,
                 )
-            try:
-                self._client.waitForField()
-            except Exception:
-                pass
-            # Pre-flight: scrub leftover prompts from a prior session's
-            # dirty exit so the next login() lands on a clean welcome.
-            self._scrub_stale_prompts()
-            return (
-                f"connected {self._cfg.mainframe.host}:{self._cfg.mainframe.port}"
+                self._teardown_after_login_failure()
+                raise ConnectTimeout(
+                    f"connect exceeded {budget:.0f}s budget; last reached state: "
+                    f"'{self._phase_state}'. s3270 torn down gracefully."
+                )
+
+            if "error" in outcome:
+                self._teardown_after_login_failure()
+                raise outcome["error"]  # type: ignore[misc]
+
+            return outcome["value"]  # type: ignore[return-value]
+
+    def _establish(self, budget: float) -> str:
+        """TCP connect + initial wait + scrub, deadline-aware. Runs on the
+        establish worker thread; never acquires self._lock (caller holds
+        it). Bounds the (re)connect attempts so a flapping link can't spawn
+        s3270 forever."""
+        deadline = time.monotonic() + budget
+
+        # Bounded (re)connect — at most ESTABLISH_MAX_CONNECTS attempts.
+        ok = False
+        for attempt in range(self.ESTABLISH_MAX_CONNECTS):
+            self._set_phase_state(
+                "tcp-connect" if attempt == 0 else f"tcp-reconnect({attempt})"
+            )
+            if self._client is not None:
+                # Reap the prior (failed) client before respawning s3270.
+                try:
+                    self._client.endSession()
+                except Exception:
+                    pass
+            self._client = self._build_client()
+            ok = bool(self._client.connect())
+            if ok:
+                break
+            if time.monotonic() > deadline:
+                break
+        if not ok:
+            self._client = None
+            raise SessionError(
+                f"connect to {self._cfg.mainframe.host}:{self._cfg.mainframe.port} "
+                f"failed after {self.ESTABLISH_MAX_CONNECTS} attempt(s)"
             )
 
-    def _scrub_stale_prompts(self) -> None:
+        self._set_phase_state("initial-screen")
+        try:
+            self._client.waitForField()
+        except Exception:
+            pass
+        if time.monotonic() > deadline:
+            self._last_screen = self._client.getScreen() or ""
+            raise ConnectTimeout(
+                f"establish wedged at state '{self._phase_state}'; last screen:\n"
+                f"{self._last_screen[:800]}"
+            )
+
+        # Pre-flight: scrub leftover prompts from a prior session's dirty
+        # exit so the next login() lands on a clean welcome. Bounded by both
+        # the cycle cap and the establish deadline.
+        self._scrub_stale_prompts(deadline)
+
+        self._set_phase_state("establish-complete")
+        return f"connected {self._cfg.mainframe.host}:{self._cfg.mainframe.port}"
+
+    def _scrub_stale_prompts(self, deadline: float | None = None) -> None:
         """Auto-recover the freshly-connected session from stuck prompts
         left by a previous dirty exit.
 
@@ -99,18 +202,28 @@ class MainframeSession:
           * Hercules version banner / "INPUT NOT RECOGNIZED" → CLEAR
           * Any panel where READY is visible             → no action
 
-        Bounded to 4 iterations; the scrub gives up silently if it
-        can't make progress — login() / disconnect() have their own
-        deeper recovery paths.
+        Bounded to ``SCRUB_MAX_CYCLES`` iterations AND (when supplied) the
+        establish ``deadline``. If the screen still shows a stuck-prompt
+        marker after the cap, or the deadline is exceeded mid-scrub, the
+        last screen is captured and ConnectTimeout is raised — the loop
+        never CLEARs forever (the failure mode seen on the last live hang,
+        where connect+scrub looped re-issuing CLEAR).
         """
         client = self._client
         if client is None:
             return
-        for _ in range(4):
+        for cycle in range(self.SCRUB_MAX_CYCLES):
+            self._set_phase_state(f"scrub-cycle-{cycle}")
             try:
                 client.waitForField()
             except Exception:
                 pass
+            if deadline is not None and time.monotonic() > deadline:
+                self._last_screen = client.getScreen() or ""
+                raise ConnectTimeout(
+                    f"scrub wedged at cycle {cycle} (state '{self._phase_state}'); "
+                    f"last screen:\n{self._last_screen[:800]}"
+                )
             screen = client.getScreen() or ""
             upper = screen.upper()
             if (
@@ -134,8 +247,17 @@ class MainframeSession:
                     pass
                 time.sleep(0.3)
                 continue
-            # No stuck-prompt markers found — done.
+            # No stuck-prompt markers found — settled, done.
             return
+
+        # Cap exhausted while the screen still shows a stuck prompt. Don't
+        # keep CLEARing forever — capture state and fail the establish.
+        self._last_screen = (client.getScreen() or "")
+        raise ConnectTimeout(
+            f"stale-prompt scrub did not settle after {self.SCRUB_MAX_CYCLES} "
+            f"cycles (state '{self._phase_state}'); last screen:\n"
+            f"{self._last_screen[:800]}"
+        )
 
     def disconnect(self) -> str:
         """Drive the session to a clean LOGOFF before tearing down the socket.

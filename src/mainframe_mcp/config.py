@@ -21,9 +21,18 @@ class MainframeCfg:
 
 @dataclass(slots=True)
 class SessionCfg:
+    # s3270 per-call wait timeout (seconds), passed to P3270Client as
+    # timeoutInSec. Bounds a SINGLE wait primitive, not a whole phase.
     connect_timeout: int = 30
     keystroke_delay: float = 0.3
     screen_change_timeout: int = 10
+    # Hard upper bound on the whole session-establish phase: TCP connect
+    # + initial screen wait + stale-prompt scrub, up to the point login()
+    # takes over. A wedged/slow s3270 or an un-settling banner can
+    # otherwise loop here unbounded (the scrub + reconnect path sits
+    # OUTSIDE the login budget). On overrun connect() tears the
+    # subprocess down and raises ConnectTimeout.
+    connect_timeout_seconds: float = 45.0
     # Hard upper bound on a full login() drive. A wedged or slow s3270
     # can otherwise block login indefinitely (each waitForField can wait
     # up to connect_timeout, and login loops many times). On exceeding
