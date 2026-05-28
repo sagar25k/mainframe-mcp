@@ -33,27 +33,33 @@ def test_make_jobname_uniqueness():
     assert len(names) >= 2
 
 
-def test_make_jobname_userid_prefix_short():
-    """Short userid → full userid prefix + remaining hex chars."""
+def test_make_jobname_userid_plus_one_char():
+    """userid + exactly ONE char (TSO STATUS/OUTPUT/CANCEL rule).
+    ADCDC (5) → 6-char jobname ADCDCx."""
     name = make_jobname(userid="ADCDC")
-    assert len(name) == 8
+    assert len(name) == 6
     assert name.startswith("ADCDC")
-    assert re.fullmatch(r"ADCDC[0-9A-F]{3}", name) is not None
+    assert re.fullmatch(r"ADCDC[0-9A-Z]", name) is not None
 
 
-def test_make_jobname_userid_prefix_7_chars():
+def test_make_jobname_userid_7_chars_plus_one():
     name = make_jobname(userid="ABCDEFG")
     assert len(name) == 8
     assert name.startswith("ABCDEFG")
-    assert re.fullmatch(r"ABCDEFG[0-9A-F]", name) is not None
+    assert re.fullmatch(r"ABCDEFG[0-9A-Z]", name) is not None
 
 
 def test_make_jobname_userid_truncated_when_8_chars():
-    """Userid >= 8 chars: truncate to leave 1 hex char for uniqueness."""
+    """Userid >= 8 chars: truncate to 7 so userid+1 stays <= 8."""
     name = make_jobname(userid="ABCDEFGH")
     assert len(name) == 8
     assert name.startswith("ABCDEFG")  # truncated to 7
-    assert re.fullmatch(r"ABCDEFG[0-9A-F]", name) is not None
+    assert re.fullmatch(r"ABCDEFG[0-9A-Z]", name) is not None
+
+
+def test_make_jobname_never_exceeds_8():
+    for uid in ("A", "ADCDC", "ABCDEFG", "ABCDEFGH", "TOOLONGUSERID"):
+        assert len(make_jobname(userid=uid)) <= 8
 
 
 def test_make_jobname_lowercases_uppercased():

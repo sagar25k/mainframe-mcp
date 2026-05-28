@@ -146,36 +146,48 @@ def select_dlm(content: str) -> str:
     )
 
 
+# Single-char suffix alphabet (36 values) for userid+1char jobnames.
+_JOBNAME_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
 def make_jobname(userid: str | None = None) -> str:
-    """Generate an 8-char JES jobname.
+    """Generate a JES jobname of the form ``<userid><1 char>``.
 
-    Many z/OS sites enforce ``jobname must start with userid`` via a JES2
-    submit exit. ADCD z/OS 1.10 does — non-conforming submissions are
-    rejected with ``IKJ56328I JOB ... REJECTED - JOBNAME MUST BE YOUR
-    USERID OR MUST START WITH YOUR USERID``. The job id is still
-    assigned, but JES2 purges the job immediately so no work runs.
+    Two ADCD host rules constrain the jobname:
 
-    When ``userid`` is given, the prefix is the userid (truncated to fit
-    in the 8-char jobname slot) and the suffix is hex from a perf-counter
-    so rapid back-to-back jobs stay unique. When ``userid`` is None or
-    empty, fall back to the legacy ``W<7hex>`` shape — useful for tests
-    and for hosts without the prefix-enforcement exit.
+      1. JES2 submit exit: jobname must START WITH the submitter's userid
+         (``IKJ56328I ... JOBNAME MUST BE YOUR USERID OR MUST START WITH
+         YOUR USERID``).
+      2. TSO ``STATUS`` / ``OUTPUT`` / ``CANCEL`` only operate on a job
+         whose jobname is ``userid + exactly ONE character``. A longer
+         suffix (e.g. ``userid + 3 hex``) is accepted by JES2 at submit
+         but then rejected by those TSO commands with the SAME IKJ56328I
+         message — so job monitoring (check_job / fetch_sysout /
+         cancel_job) silently fails. This was masked in earlier phases
+         because write verification uses LISTDS (member existence), not
+         TSO OUTPUT.
+
+    So the jobname is ``userid + 1 char``, total <= 8. For ADCDC (5
+    chars) that's ``ADCDC`` + 1 = 6 chars. The single trailing char
+    cycles over 0-9A-Z (36 distinct) for back-to-back uniqueness; the
+    collision window is 36 outstanding jobs, ample for verification.
+
+    Long userids: the userid portion is truncated to 7 so ``userid+1``
+    never exceeds the 8-char jobname slot. When ``userid`` is None/empty,
+    fall back to the legacy ``W<7hex>`` shape (hosts without the exit;
+    test fixtures).
     """
     global _JOBNAME_COUNTER
     with _JOBNAME_LOCK:
-        _JOBNAME_COUNTER = (_JOBNAME_COUNTER + 1) & 0xFFF
+        _JOBNAME_COUNTER = (_JOBNAME_COUNTER + 1) % len(_JOBNAME_ALPHABET)
         seq = _JOBNAME_COUNTER
-    ns = time.perf_counter_ns() & 0xFFFF
-    bits = ((ns << 12) | seq) & 0xFFFFFFF
 
     if userid and userid.strip():
-        prefix = userid.strip().upper()[:7]  # leave at least 1 char for suffix
-        suffix_chars = 8 - len(prefix)
-        mask = (1 << (suffix_chars * 4)) - 1
-        fmt = f"{{:0{suffix_chars}X}}"
-        return f"{prefix}{fmt.format(bits & mask)}"
+        prefix = userid.strip().upper()[:7]  # leave 1 slot for the suffix char
+        return f"{prefix}{_JOBNAME_ALPHABET[seq]}"
 
-    return f"W{bits:07X}"
+    ns = time.perf_counter_ns() & 0xFFFFFFF
+    return f"W{ns:07X}"
 
 
 def build_iebgener_jcl(

@@ -475,14 +475,41 @@ a step-execution spool. Code handling:
 
 - **For internally-generated jobnames** (`make_jobname()` used by
   the IEBGENER / IEBUPDTE write transport and by Phase 3/4 verify
-  bootstrap), the userid is passed in and prefixed onto an 8-char
-  hex-suffixed jobname (e.g. `ADCDC123`). See
-  [core/jcl_writer.py](src/mainframe_mcp/core/jcl_writer.py) and
-  `tests/test_jcl_writer.py` userid-prefix cases.
+  bootstrap), the userid is passed in and prefixed onto the jobname.
+  See [core/jcl_writer.py](src/mainframe_mcp/core/jcl_writer.py) and
+  `tests/test_jcl_writer.py` userid cases.
 - **For user-supplied JCL members** (Phase 4 `submit_jcl(pds_member)`),
   the JCL author is responsible for the inner JOB-card jobname. Use a
   jobname that starts with your userid (e.g. `//ADCDCH JOB ...` for
   userid ADCDC). The plugin cannot edit user JCL on submit.
+
+### 7a.1a TSO STATUS/OUTPUT/CANCEL require jobname = userid + 1 char
+
+A stricter, related rule surfaced during Rung-1 live verification
+(bug #8). Even when a jobname *starts with* the userid, TSO
+`STATUS` / `OUTPUT` / `CANCEL` on ADCD only operate on a job whose
+jobname is **the userid plus exactly ONE character**. A longer
+suffix (e.g. `ADCDC` + 3 chars = `ADCDCHW` or `ADCDC123`) is accepted
+by JES2 at submit — `IKJ56250I ... SUBMITTED` — but then those TSO
+commands reject it with the *same* `IKJ56328I ... JOBNAME MUST BE
+YOUR USERID OR MUST START WITH YOUR USERID` message, so job
+monitoring (`check_job` / `fetch_sysout` / `cancel_job`) silently
+fails to find a job that actually ran.
+
+**Why it was masked until Rung-1:** write verification uses `LISTDS`
+(member existence), not TSO `OUTPUT` — so the write path
+(`create_member` / `edit_member`) never depended on a queryable
+jobname. Only the Phase 4 *monitoring* path, exercised end-to-end
+for the first time in Rung-1, hits the TSO `STATUS`/`OUTPUT`
+restriction. JES2's aggressive spool purge (§7a.2) further hid it in
+earlier partial runs by making `OUTPUT` return nothing regardless.
+
+**Fix:** `make_jobname(userid)` now emits `userid + exactly 1 char`
+(36-value 0-9A-Z suffix), total ≤ 8 — e.g. `ADCDC` → `ADCDCH`. The
+userid portion is truncated to 7 for long userids so `userid+1`
+never exceeds the 8-char slot. User-supplied JCL members must follow
+the same rule to be monitorable. Pinned by `test_jcl_writer.py`
+userid+1char cases.
 
 ### 7a.2 Aggressive JES2 spool purge on z/OS 1.10
 
