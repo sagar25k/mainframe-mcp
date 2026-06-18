@@ -296,7 +296,7 @@ Claude should:
 ```
 mainframe-mcp/
 ├── README.md                       # This file (the build spec)
-├── LICENSE                         # Proprietary — all rights reserved
+├── LICENSE                         # AGPL-3.0
 ├── pyproject.toml                  # Package metadata + dependencies
 ├── requirements.txt                # Pinned deps for reproducibility
 ├── .gitignore                      # Excludes .venv, logs/, secrets, workspace/
@@ -959,7 +959,7 @@ After implementing a phase:
 ### GitHub repository
 
 - Public repo: `github.com/<your-username>/mainframe-mcp`
-- License: Proprietary — all rights reserved. No use, copy, modify, or distribution without written permission from the copyright holder (kanithisagar@gmail.com). See `LICENSE`.
+- License: **GNU AGPL-3.0** (Affero General Public License v3). Copyright (C) 2026 Sagar Kanithi <kanithisagar@gmail.com>. Strong copyleft — any use, modification, or network deployment must release Corresponding Source under the same license. See `LICENSE`.
 - Branch protection: optional for a personal project, recommended for any shared use.
 
 ### What users need to install
